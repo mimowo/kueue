@@ -13,6 +13,14 @@ This policy says how long a deprecated part of Kueue keeps working, and how user
 
 An API field has the maturity of its API version, or of its feature if that is lower.
 
+For [deprecation windows](#deprecation-windows), a beta item is in *early beta* during its first 4
+minor releases as beta, and *established* after that.
+
+- Every item, such as a new field or a new API version, counts from its own first release as beta.
+  Renaming it, or carrying it into a new API version, does not restart the count.
+- A field, label, annotation or condition is established from the start if other software must
+  release before users can migrate.
+
 ## Deprecation process
 
 Every deprecation of a beta or GA item:
@@ -36,15 +44,16 @@ The table sets how long each kind of deprecated item keeps working.
   the release that contains it. A major release counts as a minor release.
 - Each cell starts with the earliest release in which the item may stop working. The releases
   before it, starting with `N`, are the item's *window*.
+- The [maturity level](#maturity-levels) of the item in `N` decides the column.
 - When one deprecation covers items in two rows, such as a feature and its configuration, both
   keep working for the longer window.
 
-| Deprecated item | Alpha | Beta | GA |
-| --- | --- | --- | --- |
-| API version, such as `v1beta2` | any minor release | not served in `N+6`, removed in `N+10` | only in a major release; details to be decided |
-| Field of an API version | any minor release | ignored in `N+4`, removed in `N+6` | ignored 12 months after `N` ships, removed 24 months after `N` ships |
-| Feature, label, annotation, condition, field value or field default | any minor release | `N+4` | 12 months after `N` ships |
-| Configuration, flag, Helm value, metric | any minor release | `N+2` | `N+3` |
+| Deprecated item | Alpha | Early beta | Established beta | GA |
+| --- | --- | --- | --- | --- |
+| API version, such as `v1beta2` | any minor release | not served in `N+4`, removed in `N+8` | not served in `N+6`, removed in `N+10` | only in a major release; details to be decided |
+| Field of an API version | any minor release | ignored in `N+2`, removed in `N+4` | ignored in `N+4`, removed in `N+6` | ignored 12 months after `N` ships, removed 24 months after `N` ships |
+| Feature, label, annotation, condition, field value or field default | any minor release | `N+2` | `N+4` | 12 months after `N` ships |
+| Configuration, flag, Helm value, metric | any minor release | `N+2` | `N+2` | `N+3` |
 
 ## APIs
 
@@ -92,16 +101,16 @@ Kueue refuses to start when a removed gate is set.
 ## Configuration, flags and Helm
 
 This covers the `config.kueue.x-k8s.io` Configuration file, the flags of `kueue-controller-manager`,
-Helm chart values, and the defaults of the published manifests. The versions and fields of the
-Configuration file follow the configuration row of the table, not the API rows. Once an item is
-removed, Kueue refuses to start on a Configuration field or flag that it no longer knows.
+Helm chart values, and the defaults of the published manifests. The Configuration file follows the
+configuration row, not the API rows. Once an item is removed, Kueue refuses to start on a
+Configuration field or flag that it no longer knows.
 
 ## Metrics, logs and Events
 
-The metrics on the [metrics reference page](https://kueue.sigs.k8s.io/docs/reference/metrics/) are
-beta, unless they are marked alpha or stable (GA). Removing or renaming a metric or a label, or
-changing the type, unit, buckets or meaning of a metric, counts as a removal. Until the removal,
-Kueue exports the old series next to any new ones.
+This covers the metrics on the
+[metrics reference page](https://kueue.sigs.k8s.io/docs/reference/metrics/). Removing or renaming a
+metric or a label, or changing the type, unit, buckets or meaning of a metric, counts as a removal.
+Until the removal, Kueue exports the old series next to any new ones.
 
 Logs and Events have no window. A change of a log key, a verbosity level, or an Event reason or
 type is listed under *Actions Required Before Upgrading*.
