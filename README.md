@@ -114,7 +114,7 @@ Browse [concepts](https://kueue.sigs.k8s.io/docs/concepts/), [task guides](https
 <details>
 <summary><strong>Testing and compatibility</strong></summary>
 
-**API stability:** core APIs use `v1beta2` and follow the [Kubernetes deprecation policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/).
+**API stability:** core APIs use `v1beta2` and follow the [Kueue deprecation policy](DEPRECATION_POLICY.md).
 
 **Testing:** the dashboards below track the `main` branch, and end-to-end suites run on Kind clusters. For supported Kubernetes versions, see the [installation prerequisites](https://kueue.sigs.k8s.io/docs/getting-started/installation/#before-you-begin); for scalability, see the [performance test setup](test/performance).
 

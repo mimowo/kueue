@@ -20,6 +20,7 @@ If your repo has certain guidelines for contribution, put them here ahead of the
 - [Coding Guidelines](https://kueue.sigs.k8s.io/community/contribution_guidelines/coding_guidelines/) - Coding conventions and patterns for Kueue product and test code.
 - [Logging Policy](https://kueue.sigs.k8s.io/community/contribution_guidelines/logging_policy/) - Logging levels and practices for Kueue-owned code.
 - [Writing tests](https://kueue.sigs.k8s.io/community/contribution_guidelines/writing_tests/) - Coverage, test levels, and test design.
+- [Deprecation Policy](DEPRECATION_POLICY.md) - How long deprecated APIs, features, configuration and metrics keep working.
 
 ## Mentorship
 

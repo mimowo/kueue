@@ -388,6 +388,9 @@ The ShortWorkloadNames features are available starting from versions 0.15.7 and 
 
 ### Feature gates for graduated or deprecated features
 
+The [deprecation policy](https://github.com/kubernetes-sigs/kueue/blob/main/DEPRECATION_POLICY.md#features-and-feature-gates)
+says how long these feature gates stay before they are removed.
+
 {{< feature-gates-table stage="ga-deprecated" >}}
 
 ## What's next

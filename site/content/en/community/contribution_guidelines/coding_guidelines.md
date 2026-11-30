@@ -16,8 +16,6 @@ Be familiar with these core guidelines:
 - [SIG Scheduling Contributor Guide](https://git.k8s.io/community/sig-scheduling/CONTRIBUTING.md)
   — contribution guidance specific to the Kubernetes scheduling ecosystem that
   Kueue is part of.
-- [Kubernetes Deprecation Policy](https://kubernetes.io/docs/reference/using-api/deprecation-policy/)
-  — rules for API version lifetimes (alpha, beta, GA) and removal timelines.
 - [Kubernetes API Changes](https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api_changes.md)
   — how to evolve API types, add new fields behind feature gates, and handle
   compatibility across versions.
@@ -25,6 +23,12 @@ Be familiar with these core guidelines:
   — naming, status conventions, conditions, and general API design patterns.
 - [Feature Gates](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/)
   — the mechanism for staging new features through alpha/beta/GA lifecycles.
+
+Deprecations and removals follow the
+[Kueue Deprecation Policy](https://github.com/kubernetes-sigs/kueue/blob/main/DEPRECATION_POLICY.md).
+It is based on the
+[Kubernetes Deprecation Policy](https://kubernetes.io/docs/reference/deprecation-policy/), with
+windows adjusted to the two-month release cycle of Kueue.
 
 ---
 
