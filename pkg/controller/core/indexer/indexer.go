@@ -30,6 +30,7 @@ import (
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilresource "sigs.k8s.io/kueue/pkg/util/resource"
 	"sigs.k8s.io/kueue/pkg/util/slices"
@@ -55,6 +56,8 @@ const (
 	// WorkloadSliceNameKey is an index for pods by their workload slice name annotation.
 	// Used to find pods belonging to an elastic workload slice chain.
 	WorkloadSliceNameKey = "metadata.workloadSliceName"
+	// WorkloadGroupKey is an index for workloads by their workload-group annotation.
+	WorkloadGroupKey = "metadata.workloadGroup"
 
 	// OwnerReferenceGroupKindFmt defines the format string used to construct a field path
 	// for indexing or matching against a specific owner Group and Kind in a Kubernetes object's metadata.
@@ -119,6 +122,17 @@ func IndexWorkloadQueue(obj client.Object) []string {
 		return nil
 	}
 	return []string{string(wl.Spec.QueueName)}
+}
+
+func IndexWorkloadGroup(obj client.Object) []string {
+	wl, ok := obj.(*kueue.Workload)
+	if !ok {
+		return nil
+	}
+	if group := wl.Annotations[constants.WorkloadGroupAnnotation]; group != "" {
+		return []string{group}
+	}
+	return nil
 }
 
 func IndexWorkloadClusterQueue(obj client.Object) []string {

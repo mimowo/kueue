@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
@@ -109,6 +110,16 @@ func (wh *Webhook) Default(ctx context.Context, obj *appsv1.Deployment) error {
 		return err
 	}
 	if suspend {
+		if deploymentconstants.IsElasticDeployment(deployment.Object()) {
+			queueName := jobframework.QueueNameForObject(deployment.Object())
+			if queueName != "" {
+				if deployment.Spec.Template.Labels == nil {
+					deployment.Spec.Template.Labels = make(map[string]string, 1)
+				}
+				deployment.Spec.Template.Labels[controllerconstants.QueueLabel] = string(queueName)
+			}
+			return nil
+		}
 		if deployment.Spec.Template.Annotations == nil {
 			deployment.Spec.Template.Annotations = make(map[string]string, 1)
 		}
@@ -174,6 +185,9 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *appsv1.De
 
 	allErrs := jobframework.ValidateQueueName(newDeployment.Object())
 	allErrs = append(allErrs, jobframework.ValidateElasticJobAnnotation(newDeployment.Object(), newDeployment.GVK())...)
+	if features.Enabled(features.ElasticDeployments) {
+		allErrs = append(allErrs, jobframework.ValidateUpdateForElasticJobAnnotation(oldDeployment.Object(), newDeployment.Object())...)
+	}
 
 	// Removing the queue-name is forbidden.
 	if newQueueName == "" {

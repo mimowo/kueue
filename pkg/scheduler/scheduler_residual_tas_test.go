@@ -123,7 +123,7 @@ func TestDeferredFitFlavorScanWithResidualTASPods(t *testing.T) {
 			// Exercise the overlapping-preemptions DeferredFit branch with the same recorded scan.
 			e.assignment.WaitingForResidualTASPods = tc.residual
 			e.waitingForOverlappingPreemptions = !tc.residual
-			s.processEntry(ctx, &e, snap, preemption.PreemptedWorkloads{}, nil)
+			s.processEntry(ctx, &e, snap, preemption.PreemptedWorkloads{}, nil, nil)
 			if e.inadmissibleMsg != tc.wantMessage {
 				t.Errorf("inadmissible message=%q, want %q", e.inadmissibleMsg, tc.wantMessage)
 			}

@@ -24,6 +24,7 @@ import (
 	"k8s.io/component-base/featuregate"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
@@ -140,6 +141,51 @@ func TestSatisfiesPreemptionPolicy(t *testing.T) {
 				PriorityBoost(200).Obj(),
 			policy: kueue.PreemptionPolicyAny,
 			want:   true,
+		},
+		"ElasticDeployments: same WorkloadGroup blocks LowerPriority preemption": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments: true,
+			},
+			preemptor: preemptor.Clone().Priority(1000).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			candidate: candidate.Clone().Priority(100).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			policy:    kueue.PreemptionPolicyLowerPriority,
+			want:      false,
+		},
+		"ElasticDeployments: same WorkloadGroup blocks Any preemption": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments: true,
+			},
+			preemptor: preemptor.Clone().Priority(1000).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			candidate: candidate.Clone().Priority(100).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			policy:    kueue.PreemptionPolicyAny,
+			want:      false,
+		},
+		"ElasticDeployments: different WorkloadGroups still allow preemption": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments: true,
+			},
+			preemptor: preemptor.Clone().Priority(1000).Annotation(constants.WorkloadGroupAnnotation, "dep-a").Obj(),
+			candidate: candidate.Clone().Priority(100).Annotation(constants.WorkloadGroupAnnotation, "dep-b").Obj(),
+			policy:    kueue.PreemptionPolicyLowerPriority,
+			want:      true,
+		},
+		"ElasticDeployments: same WorkloadGroup in different namespaces still allows preemption": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments: true,
+			},
+			preemptor: utiltestingapi.MakeWorkload("preemptor", "ns-a").Priority(1000).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			candidate: utiltestingapi.MakeWorkload("candidate", "ns-b").Priority(100).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			policy:    kueue.PreemptionPolicyLowerPriority,
+			want:      true,
+		},
+		"ElasticDeployments disabled: same WorkloadGroup does not block preemption": {
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments: false,
+			},
+			preemptor: preemptor.Clone().Priority(1000).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			candidate: candidate.Clone().Priority(100).Annotation(constants.WorkloadGroupAnnotation, "dep-uid").Obj(),
+			policy:    kueue.PreemptionPolicyLowerPriority,
+			want:      true,
 		},
 	}
 

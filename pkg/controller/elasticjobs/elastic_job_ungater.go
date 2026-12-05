@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
+	"sigs.k8s.io/kueue/pkg/podset"
 	"sigs.k8s.io/kueue/pkg/resources"
 	utilclient "sigs.k8s.io/kueue/pkg/util/client"
 	"sigs.k8s.io/kueue/pkg/util/expectations"
@@ -59,6 +60,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
+	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -81,6 +83,7 @@ var _ predicate.TypedPredicate[*kueue.Workload] = (*elasticJobUngater)(nil)
 
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors,verbs=get;list;watch
 
 func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracker *roletracker.RoleTracker, customLabels *metrics.CustomLabels) (string, error) {
 	r := &elasticJobUngater{
@@ -175,7 +178,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
 			podSetName := utilpod.PodSetName(pod)
-			update, err := admissionUpdateForPodSet(active, podSetName)
+			update, err := r.admissionUpdateForPodSet(ctx, active, podSetName)
 			if err != nil {
 				return false, err
 			}
@@ -206,6 +209,36 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 type podAdmissionUpdate struct {
 	annotations  map[string]string
 	nodeSelector map[string]string
+	tolerations  []corev1.Toleration
+}
+
+func (r *elasticJobUngater) admissionUpdateForPodSet(ctx context.Context, wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
+	update, err := admissionUpdateForPodSet(wl, podSetName)
+	if err != nil {
+		return podAdmissionUpdate{}, err
+	}
+	if features.Enabled(features.ElasticDeployments) && wl.Status.Admission != nil {
+		psaIdx := slices.IndexFunc(wl.Status.Admission.PodSetAssignments, func(psa kueue.PodSetAssignment) bool {
+			return psa.Name == podSetName
+		})
+		psIdx := slices.IndexFunc(wl.Spec.PodSets, func(ps kueue.PodSet) bool {
+			return ps.Name == podSetName
+		})
+		if psaIdx >= 0 && psIdx >= 0 {
+			info, err := podset.FromAssignment(ctx, r.client, &wl.Status.Admission.PodSetAssignments[psaIdx], &wl.Spec.PodSets[psIdx])
+			if err != nil {
+				return podAdmissionUpdate{}, fmt.Errorf("resolving flavor assignment for PodSet %q: %w", podSetName, err)
+			}
+			for key, value := range info.NodeSelector {
+				if old, exists := update.nodeSelector[key]; exists && old != value {
+					return podAdmissionUpdate{}, fmt.Errorf("conflicting %q node selector updates for PodSet %q", key, podSetName)
+				}
+				update.nodeSelector[key] = value
+			}
+			update.tolerations = utiltolerations.Merge(info.Tolerations, update.tolerations)
+		}
+	}
+	return update, nil
 }
 
 func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
@@ -239,6 +272,7 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
 				}
 				update.nodeSelector[key] = value
 			}
+			update.tolerations = utiltolerations.Merge(update.tolerations, psUpdate.Tolerations)
 		}
 	}
 	return update, nil
@@ -268,11 +302,17 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
 	if !podAdmissionCompatible(pod, update) {
 		return false, fmt.Errorf("pod %s/%s has immutable admission metadata from a different ProvisioningRequest", pod.Namespace, pod.Name)
 	}
+	mergedTolerations := utiltolerations.Merge(pod.Spec.Tolerations, update.tolerations)
+	tolerationsChanged := len(mergedTolerations) != len(pod.Spec.Tolerations)
 	changed := !utilmaps.Contains(pod.Annotations, update.annotations) ||
-		!utilmaps.Contains(pod.Spec.NodeSelector, update.nodeSelector)
+		!utilmaps.Contains(pod.Spec.NodeSelector, update.nodeSelector) ||
+		tolerationsChanged
 	if changed {
 		utilmaps.Copy(&pod.Annotations, update.annotations)
 		utilmaps.Copy(&pod.Spec.NodeSelector, update.nodeSelector)
+		if tolerationsChanged {
+			pod.Spec.Tolerations = mergedTolerations
+		}
 	}
 	return changed, nil
 }
@@ -299,7 +339,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 			update, found := admissionUpdates[ps]
 			if !found {
 				var err error
-				update, err = admissionUpdateForPodSet(wl, ps)
+				update, err = r.admissionUpdateForPodSet(ctx, wl, ps)
 				if err != nil {
 					return nil, nil, err
 				}

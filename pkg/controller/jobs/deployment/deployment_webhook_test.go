@@ -241,6 +241,20 @@ func TestDefault(t *testing.T) {
 				PodTemplateSpecLabel(constants.WorkloadPriorityClassLabel, "test").
 				Obj(),
 		},
+		"elastic deployment copies only queue-name into pod template": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			deployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				Label(constants.WorkloadPriorityClassLabel, "high").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			want: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				Label(constants.WorkloadPriorityClassLabel, "high").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodTemplateSpecQueue("test-queue").
+				Obj(),
+		},
 		"shouldn't propagate top-level annotation when no queue is set": {
 			deployment: testingdeployment.MakeDeployment("test-pod", "").
 				SetAnnotation(constants.WaitForPodsReadyAnnotation, staleWFPR).
@@ -476,6 +490,13 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
+		},
+		"elastic job annotation is accepted on create when ElasticDeployments is enabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
 		},
 	}
 
@@ -754,6 +775,49 @@ func TestValidateUpdate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
+		},
+		"elastic job annotation cannot be added on update when ElasticDeployments is enabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
+				},
+			}.ToAggregate(),
+		},
+		"elastic job annotation cannot be removed on update when ElasticDeployments is enabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				Obj(),
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
+				},
+			}.ToAggregate(),
+		},
+		"keeping elastic job annotation on update is allowed when ElasticDeployments is enabled": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
 		},
 	}
 

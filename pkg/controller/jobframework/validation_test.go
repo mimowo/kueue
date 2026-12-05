@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	"go.uber.org/mock/gomock"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1312,4 +1313,85 @@ func TestResolveLimitRangeForPodSpecUpdates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateElasticJobAnnotationForDeployment(t *testing.T) {
+	deploymentGVK := appsv1.SchemeGroupVersion.WithKind("Deployment")
+	annotationPath := field.NewPath("metadata", "annotations").Key(workloadslicing.EnabledAnnotationKey)
+
+	makeDep := func(annotations map[string]string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			Name:        "web",
+			Namespace:   "default",
+			Annotations: annotations,
+		}
+	}
+
+	t.Run("create", func(t *testing.T) {
+		testCases := map[string]struct {
+			featureGates map[featuregate.Feature]bool
+			annotations  map[string]string
+			wantErr      field.ErrorList
+		}{
+			"rejected when ElasticDeployments is disabled": {
+				featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: false},
+				annotations:  map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue},
+				wantErr: field.ErrorList{
+					field.Forbidden(annotationPath, ""),
+				},
+			},
+			"allowed when ElasticDeployments is enabled": {
+				featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+				annotations:  map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue},
+			},
+			"ignored when annotation value is not true": {
+				featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+				annotations:  map[string]string{workloadslicing.EnabledAnnotationKey: "invalid"},
+			},
+		}
+		for name, tc := range testCases {
+			t.Run(name, func(t *testing.T) {
+				features.SetFeatureGatesDuringTest(t, tc.featureGates)
+				gotErr := jobframework.ValidateElasticJobAnnotation(makeDep(tc.annotations), deploymentGVK)
+				if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+					t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		enabled := map[string]string{workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue}
+		testCases := map[string]struct {
+			oldAnnotations map[string]string
+			newAnnotations map[string]string
+			wantErr        field.ErrorList
+		}{
+			"unchanged opted-in deployment is allowed": {
+				oldAnnotations: enabled,
+				newAnnotations: enabled,
+			},
+			"adding annotation on existing deployment is rejected": {
+				newAnnotations: enabled,
+				wantErr: field.ErrorList{
+					field.Invalid(annotationPath, "", ""),
+				},
+			},
+			"removing annotation on opted-in deployment is rejected": {
+				oldAnnotations: enabled,
+				wantErr: field.ErrorList{
+					field.Invalid(annotationPath, "", ""),
+				},
+			},
+		}
+		for name, tc := range testCases {
+			t.Run(name, func(t *testing.T) {
+				features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{features.ElasticDeployments: true})
+				gotErr := jobframework.ValidateUpdateForElasticJobAnnotation(makeDep(tc.oldAnnotations), makeDep(tc.newAnnotations))
+				if diff := cmp.Diff(tc.wantErr, gotErr, cmpopts.IgnoreFields(field.Error{}, "BadValue", "Detail")); diff != "" {
+					t.Errorf("Unexpected error (-want,+got):\n%s", diff)
+				}
+			})
+		}
+	})
 }

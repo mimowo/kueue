@@ -309,7 +309,7 @@ func TestRequeueAfterRetryAtTiming(t *testing.T) {
 					}
 					result.retryAt = &retryAt
 					e.recordAssignment(result)
-					scheduler.processEntry(ctx, &e, snap, make(preemption.PreemptedWorkloads), map[kueue.ClusterQueueReference]int{})
+					scheduler.processEntry(ctx, &e, snap, make(preemption.PreemptedWorkloads), nil, map[kueue.ClusterQueueReference]int{})
 					scheduler.finishEntry(ctx, log, &e)
 				}
 

@@ -242,6 +242,8 @@ var (
 		controllerconsts.WorkloadAllowedResourceFlavorAnnotation,
 		kueue.WorkloadSliceNameAnnotation,
 		workloadslicing.WorkloadSliceReplacementFor,
+		constants.WorkloadGroupAnnotation,
+		constants.WorkloadRolloutReleasableCountAnnotation,
 		podconstants.IsGroupWorkloadAnnotationKey,
 	}
 )
@@ -527,8 +529,8 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 // loadJob loads a job from the Kubernetes cluster and determines
 // if it is deleted or should be treated as absent.
 func (r *JobReconciler) loadJob(ctx context.Context, key *types.NamespacedName, job GenericJob) (*LoadResult, error) {
-	if cJob, isComposable := job.(ComposableJob); isComposable {
-		return cJob.Load(ctx, r.client, key)
+	if loader, isCustom := job.(JobWithCustomLoad); isCustom {
+		return loader.Load(ctx, r.client, key)
 	}
 	obj := job.Object()
 	if err := r.client.Get(ctx, *key, obj); err != nil {
@@ -1254,7 +1256,53 @@ func (r *JobReconciler) syncWorkloadSliceState(ctx context.Context, job GenericJ
 	if err := r.updateWorkloadPriorityAndQueueName(ctx, job, live...); err != nil {
 		return err
 	}
+	if err := r.syncCustomWorkloadAnnotations(ctx, job, live...); err != nil {
+		return err
+	}
 	return UpdatePartialPreemptionAnnotation(ctx, r.client, job.Object(), live...)
+}
+
+func (r *JobReconciler) syncCustomWorkloadAnnotations(ctx context.Context, job GenericJob, wls ...*kueue.Workload) error {
+	jwa, ok := job.(JobWithCustomWorkloadAnnotations)
+	if !ok {
+		return nil
+	}
+	for _, wl := range wls {
+		if wl == nil {
+			continue
+		}
+		desired := jwa.CustomWorkloadAnnotations(wl)
+		if len(desired) == 0 {
+			continue
+		}
+		if err := clientutil.Patch(ctx, r.client, wl, func() (bool, error) {
+			return applyWorkloadAnnotations(wl, desired), nil
+		}); err != nil {
+			return fmt.Errorf("syncing custom workload annotations on %s: %w", klog.KObj(wl), err)
+		}
+	}
+	return nil
+}
+
+func applyWorkloadAnnotations(wl *kueue.Workload, desired map[string]string) bool {
+	changed := false
+	for k, v := range desired {
+		if v == "" {
+			if _, exists := wl.Annotations[k]; exists {
+				delete(wl.Annotations, k)
+				changed = true
+			}
+			continue
+		}
+		if wl.Annotations[k] != v {
+			if wl.Annotations == nil {
+				wl.Annotations = make(map[string]string, len(desired))
+			}
+			wl.Annotations[k] = v
+			changed = true
+		}
+	}
+	return changed
 }
 
 // workloadOwnedBy reports whether the workload is already associated with the
@@ -2237,6 +2285,9 @@ func ConstructWorkload(ctx context.Context, c client.Client, job GenericJob, lab
 	}
 
 	wl := NewWorkload(newWorkloadName(job, extra), object, podSets, labelKeysToCopy, annotationsToCopy)
+	if jwa, ok := job.(JobWithCustomWorkloadAnnotations); ok {
+		applyWorkloadAnnotations(wl, jwa.CustomWorkloadAnnotations(wl))
+	}
 	if wl.Labels == nil {
 		wl.Labels = make(map[string]string)
 	}
@@ -2316,8 +2367,15 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 
 	switch len(workloadSlices) {
 	case 0:
-		// First workload - set origin name to itself.
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, wl.Name)
+		// First workload - set origin name to the provider's stable name if any,
+		// otherwise to itself.
+		sliceName := wl.Name
+		if provider, ok := job.(ElasticWorkloadSliceNameProvider); ok {
+			if name := provider.WorkloadSliceName(); name != "" {
+				sliceName = name
+			}
+		}
+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, sliceName)
 		return nil
 	case 1:
 		// Scale-up event - link to old slice and carry origin name.

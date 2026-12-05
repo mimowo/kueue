@@ -169,6 +169,12 @@
     lockToDefault: false
     preRelease: Alpha
     version: "0.20"
+- name: ElasticDeployments
+  versionedSpecs:
+  - default: false
+    lockToDefault: false
+    preRelease: Alpha
+    version: "0.22"
 - name: ElasticJobsViaWorkloadSlices
   versionedSpecs:
   - default: false

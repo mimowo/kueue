@@ -31,6 +31,7 @@ import (
 	kftraining "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -78,6 +79,7 @@ var (
 		rayv1.GroupVersion.WithKind("RayService").String(),
 		sparkv1beta2.GroupVersion.WithKind("SparkApplication").String(),
 	)
+	deploymentGVK              = appsv1.SchemeGroupVersion.WithKind("Deployment")
 	supportedPrebuiltWlJobGVKs = sets.New(
 		batchv1.SchemeGroupVersion.WithKind("Job").String(),
 		jobset.SchemeGroupVersion.WithKind("JobSet").String(),
@@ -156,10 +158,17 @@ func ValidateElasticJobAnnotation(obj client.Object, gvk schema.GroupVersionKind
 	if !workloadslicing.Enabled(obj) {
 		return allErrs
 	}
-	if !supportedElasticJobGVKs.Has(gvk.String()) {
+	if !isSupportedElasticJobGVK(gvk) {
 		allErrs = append(allErrs, field.Forbidden(elasticJobAnnotationPath, fmt.Sprintf("elastic job is not supported for %q", gvk)))
 	}
 	return allErrs
+}
+
+func isSupportedElasticJobGVK(gvk schema.GroupVersionKind) bool {
+	if gvk == deploymentGVK {
+		return features.Enabled(features.ElasticDeployments)
+	}
+	return supportedElasticJobGVKs.Has(gvk.String())
 }
 
 // validateElasticJobScaleUpStrategyAnnotation validates kueue.x-k8s.io/elastic-job-scale-up-strategy
@@ -277,17 +286,21 @@ func validateJobUpdateForWorkloadPriorityClassName(oldJob, newJob GenericJob) fi
 	return ValidateUpdateForWorkloadPriorityClassName(newJob.IsSuspended(), oldJob.Object(), newJob.Object())
 }
 
-// validatedUpdateForEnabledWorkloadSlice validates that the workload-slicing toggle remains immutable on update.
+// ValidateUpdateForElasticJobAnnotation validates that the workload-slicing toggle remains immutable on update.
 //
-// It compares the boolean returned by workloadslicing.Enabled for the old and new Job objects.
+// It compares the boolean returned by workloadslicing.Enabled for the old and new objects.
 // If the value changed, it returns a field.ErrorList with a single field.Invalid pointing at
 // annotations[workloadslicing.EnabledAnnotationKey] and using apivalidation.FieldImmutableErrorMsg.
-// If the value did not change, // it returns nil.
-func validatedUpdateForEnabledWorkloadSlice(oldJob, newJob GenericJob) field.ErrorList {
-	if oldEnabled, newEnabled := workloadslicing.Enabled(oldJob.Object()), workloadslicing.Enabled(newJob.Object()); oldEnabled != newEnabled {
+// If the value did not change, it returns nil.
+func ValidateUpdateForElasticJobAnnotation(oldObj, newObj client.Object) field.ErrorList {
+	if oldEnabled, newEnabled := workloadslicing.Enabled(oldObj), workloadslicing.Enabled(newObj); oldEnabled != newEnabled {
 		return field.ErrorList{field.Invalid(elasticJobAnnotationPath, newEnabled, apivalidation.FieldImmutableErrorMsg)}
 	}
 	return nil
+}
+
+func validatedUpdateForEnabledWorkloadSlice(oldJob, newJob GenericJob) field.ErrorList {
+	return ValidateUpdateForElasticJobAnnotation(oldJob.Object(), newJob.Object())
 }
 
 // validateUpdateForPartialPreemptionAnnotation validates that the partial-preemption opt-in

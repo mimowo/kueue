@@ -187,11 +187,18 @@ func NewLoadResult(shouldFinalize bool, found bool) *LoadResult {
 	return &LoadResult{ShouldFinalize: shouldFinalize, Found: found}
 }
 
+// JobWithCustomLoad is an optional interface implemented by jobs whose loading
+// requires more than fetching the primary object (for example, loading Pods or
+// owning objects).
+type JobWithCustomLoad interface {
+	// Load loads the job identified by key and any related objects it needs.
+	Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+}
+
 // ComposableJob is an optional interface that should be implemented by generic jobs
 // composed of multiple API objects.
 type ComposableJob interface {
-	// Load loads all members of the composable job.
-	Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+	JobWithCustomLoad
 
 	// Run unsuspends all members of the ComposableJob and injects node affinity
 	// with pod set counts extracted from the workload into all members of the job.
@@ -230,6 +237,13 @@ type ComposableJob interface {
 type JobWithCustomWorkloadConditions interface {
 	// CustomWorkloadConditions returns custom workload conditions and whether the status changed.
 	CustomWorkloadConditions(wl *kueue.Workload) ([]metav1.Condition, bool)
+}
+
+// JobWithCustomWorkloadAnnotations is an optional interface for jobs that maintain
+// Kueue-internal annotations directly on their Workloads (on creation and on live slices).
+// A key mapped to the empty string is removed from the Workload if present.
+type JobWithCustomWorkloadAnnotations interface {
+	CustomWorkloadAnnotations(wl *kueue.Workload) map[string]string
 }
 
 // JobWithCustomEquivalenceOptions is an optional interface that should be implemented
@@ -281,6 +295,14 @@ type ElasticWorkloadNameProvider interface {
 	// GetWorkloadNameExtraPart returns additional information used
 	// to build the workload name.
 	GetWorkloadNameExtraPart() string
+}
+
+// ElasticWorkloadSliceNameProvider is an optional interface implemented by elastic
+// jobs that supply a deterministic WorkloadSliceNameAnnotation value (for example,
+// when Pods are stamped by a webhook before the first Workload slice exists).
+type ElasticWorkloadSliceNameProvider interface {
+	// WorkloadSliceName returns the stable slice chain name for this job's Workloads.
+	WorkloadSliceName() string
 }
 
 // TopLevelJob is an optional interface used to indicate

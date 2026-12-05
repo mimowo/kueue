@@ -87,6 +87,17 @@ const (
 	// the key of the workload slice it is intended to replace.
 	WorkloadSliceReplacementForAnnotation = "kueue.x-k8s.io/workload-slice-replacement-for"
 
+	// WorkloadGroupAnnotation links Workloads that belong to the same logical group
+	// within a namespace (for example, ReplicaSet Workloads of one elastic Deployment).
+	// Workloads in the same group do not preempt each other and may transfer excess
+	// rollout quota between each other.
+	WorkloadGroupAnnotation = "kueue.x-k8s.io/workload-group"
+
+	// WorkloadRolloutReleasableCountAnnotation advertises how many excess reserved
+	// replicas an admitted elastic Workload is holding for atomic rollout transfer
+	// to sibling Workloads in the same WorkloadGroup.
+	WorkloadRolloutReleasableCountAnnotation = "kueue.x-k8s.io/rollout-releasable-count"
+
 	// ElasticJobScaleUpAnnotationKey refers to the annotation key present on Jobs that support
 	// partial scale up.
 	// This annotation is alpha-level.

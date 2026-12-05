@@ -1903,3 +1903,77 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestUngaterAppliesFlavorNodeLabelsAndTolerationsForElasticDeployments(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticDeployments, true)
+	now := time.Now().Truncate(time.Second)
+
+	rf := utiltestingapi.MakeResourceFlavor("f1").
+		NodeLabel("flavor", "f1").
+		Toleration(corev1.Toleration{
+			Key:      "gpu",
+			Operator: corev1.TolerationOpEqual,
+			Value:    "true",
+			Effect:   corev1.TaintEffectNoSchedule,
+		}).
+		Obj()
+
+	wl := utiltestingapi.MakeWorkload("wl", "ns").
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		ControllerReference(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "ReplicaSet"}, "web-rs1", "rs-uid").
+		PodSets(*utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).Request(corev1.ResourceCPU, "500m").Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+					Assignment(corev1.ResourceCPU, "f1", "500m").
+					Count(1).
+					Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	pod := testingpod.MakePod("web-rs1-0", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
+		Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+		Gate(kueue.ElasticJobSchedulingGate).
+		Obj()
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kClient := utiltesting.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+		WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+		WithStatusSubresource(wl).
+		WithObjects(rf, wl, pod).
+		Build()
+
+	ungater := &elasticJobUngater{
+		client:            kClient,
+		clock:             testingclock.NewFakeClock(now),
+		expectationsStore: expectations.NewStore(ControllerName),
+	}
+
+	if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: "wl"}); err != nil {
+		t.Fatalf("Reconcile returned error: %v", err)
+	}
+
+	var gotPod corev1.Pod
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "web-rs1-0"}, &gotPod); err != nil {
+		t.Fatalf("getting pod: %v", err)
+	}
+	wantPod := testingpod.MakePod("web-rs1-0", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
+		Label(constants.PodSetLabel, string(kueue.DefaultPodSetName)).
+		NodeSelector("flavor", "f1").
+		Obj()
+	wantPod.Spec.Tolerations = []corev1.Toleration{{
+		Key:      "gpu",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "true",
+		Effect:   corev1.TaintEffectNoSchedule,
+	}}
+	if diff := gocmp.Diff(wantPod, &gotPod, podCmpOpts...); diff != "" {
+		t.Errorf("Pod mismatch (-want,+got):\n%s", diff)
+	}
+}

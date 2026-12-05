@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +37,7 @@ import (
 	ctrlconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
@@ -150,8 +152,14 @@ func (w *PodWebhook) Default(ctx context.Context, obj *corev1.Pod) error {
 
 		// Do not suspend a Pod whose owner is already managed by Kueue
 		ancestorJob, err := w.integrationManager.FindAncestorJobManagedByKueue(ctx, w.client, pod.Object(), w.manageJobsWithoutQueueName)
-		if err != nil || ancestorJob != nil {
+		if err != nil {
 			return err
+		}
+		if ancestorJob != nil {
+			if dep, ok := ancestorJob.(*appsv1.Deployment); ok && deploymentconstants.IsElasticDeployment(dep) {
+				applyElasticDeploymentPodDefaults(obj)
+			}
+			return nil
 		}
 
 		// Local queue defaulting
@@ -206,6 +214,28 @@ func (w *PodWebhook) Default(ctx context.Context, obj *corev1.Pod) error {
 	}
 
 	return nil
+}
+
+// applyElasticDeploymentPodDefaults adds the elastic-job scheduling gate and stamps the
+// Workload slice name and PodSet label derived from the Pod's owning ReplicaSet.
+func applyElasticDeploymentPodDefaults(pod *corev1.Pod) {
+	owner := metav1.GetControllerOf(pod)
+	if owner == nil ||
+		owner.Kind != deploymentconstants.ReplicaSetGVK.Kind ||
+		owner.APIVersion != deploymentconstants.ReplicaSetGVK.GroupVersion().String() {
+		return
+	}
+	utilpod.Gate(pod, kueue.ElasticJobSchedulingGate)
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string, 1)
+	}
+	pod.Annotations[kueue.WorkloadSliceNameAnnotation] = jobframework.GetWorkloadNameForOwnerWithGVK(
+		owner.Name, owner.UID, deploymentconstants.ReplicaSetGVK,
+	)
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string, 1)
+	}
+	pod.Labels[constants.PodSetLabel] = string(kueue.DefaultPodSetName)
 }
 
 // +kubebuilder:webhook:path=/validate--v1-pod,mutating=false,failurePolicy=fail,sideEffects=None,groups="",resources=pods,verbs=create;update,versions=v1,name=vpod.kb.io,admissionReviewVersions=v1

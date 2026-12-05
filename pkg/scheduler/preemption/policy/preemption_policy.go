@@ -20,11 +20,24 @@ import (
 	"github.com/go-logr/logr"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/constants"
+	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/priority"
 	"sigs.k8s.io/kueue/pkg/workload"
 )
 
+func sameWorkloadGroup(a, b *kueue.Workload) bool {
+	if a == nil || b == nil || a.Namespace != b.Namespace {
+		return false
+	}
+	group := a.Annotations[constants.WorkloadGroupAnnotation]
+	return group != "" && group == b.Annotations[constants.WorkloadGroupAnnotation]
+}
+
 func SatisfiesPreemptionPolicy(log logr.Logger, preemptor, candidate *kueue.Workload, workloadOrdering workload.Ordering, policy kueue.PreemptionPolicy) bool {
+	if features.Enabled(features.ElasticDeployments) && sameWorkloadGroup(preemptor, candidate) {
+		return false
+	}
 	preemptorPriority := priority.EffectivePriority(log, preemptor)
 	candidatePriority := priority.EffectivePriority(log, candidate)
 

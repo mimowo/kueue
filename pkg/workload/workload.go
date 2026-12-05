@@ -478,6 +478,13 @@ func computeSchedulingHash(log logr.Logger, wl *kueue.Workload, totalRequests []
 			shape["replacementFor"] = val
 		}
 	}
+	// Workloads in a Deployment rollout group can receive donor quota from sibling
+	// Workloads in the same group, so they are not scheduling-equivalent to unrelated Workloads.
+	if features.Enabled(features.ElasticDeployments) {
+		if val := wl.GetAnnotations()[constants.WorkloadGroupAnnotation]; val != "" {
+			shape["workloadGroup"] = wl.Namespace + "/" + val
+		}
+	}
 	shapeJSON, err := json.Marshal(shape)
 	if err != nil {
 		log.Error(err, "Failed to compute scheduling hash", "workload", klog.KObj(wl))

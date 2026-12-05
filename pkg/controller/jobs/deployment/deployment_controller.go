@@ -20,10 +20,13 @@ import (
 	"context"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 )
@@ -40,6 +43,7 @@ func RegisterIntegration(m *jobframework.IntegrationManager) error {
 	return m.RegisterIntegration(FrameworkName, jobframework.IntegrationCallbacks{
 		SetupIndexes:                    SetupIndexes,
 		NewReconciler:                   jobframework.NewNoopReconcilerFactory(gvk),
+		NewAdditionalReconcilers:        []jobframework.ReconcilerFactory{newReplicaSetReconciler},
 		GVK:                             gvk,
 		SetupWebhook:                    SetupWebhook,
 		JobType:                         &appsv1.Deployment{},
@@ -65,6 +69,15 @@ func (d *Deployment) GVK() schema.GroupVersionKind {
 	return gvk
 }
 
-func SetupIndexes(context.Context, client.FieldIndexer) error {
-	return nil
+func SetupIndexes(ctx context.Context, fieldIndexer client.FieldIndexer) error {
+	if err := fieldIndexer.IndexField(ctx, &corev1.Pod{}, indexer.OwnerReferenceUID, indexer.IndexOwnerUID); err != nil {
+		return err
+	}
+	if err := fieldIndexer.IndexField(ctx, &appsv1.ReplicaSet{}, indexer.OwnerReferenceUID, indexer.IndexOwnerUID); err != nil {
+		return err
+	}
+	if err := fieldIndexer.IndexField(ctx, &kueue.Workload{}, indexer.WorkloadGroupKey, indexer.IndexWorkloadGroup); err != nil {
+		return err
+	}
+	return jobframework.SetupWorkloadOwnerIndex(ctx, fieldIndexer, deploymentconstants.ReplicaSetGVK)
 }

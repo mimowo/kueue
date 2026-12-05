@@ -706,6 +706,12 @@ func (p *Pod) Finalize(ctx context.Context, c client.Client) error {
 
 func (p *Pod) Skip(ctx context.Context) bool {
 	log := ctrl.LoggerFrom(ctx)
+	if features.Enabled(features.ElasticDeployments) && p.isFound &&
+		p.pod.GetAnnotations()[kueue.WorkloadSliceNameAnnotation] != "" &&
+		p.pod.GetAnnotations()[podconstants.SuspendedByParentAnnotation] == "" {
+		log.V(3).Info("Skipping pod managed by elastic Deployment integration")
+		return true
+	}
 	// Skip pod reconciliation, if pod is found, and it's managed label is not set or incorrect.
 	if v, ok := p.pod.GetLabels()[constants.ManagedByKueueLabelKey]; p.isFound && (!ok || v != constants.ManagedByKueueLabelValue) {
 		log.V(3).Info("Skipping pod, not managed by Kueue", "managedLabel", v, "labelSet", ok)

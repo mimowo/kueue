@@ -1921,7 +1921,13 @@ func shouldRequeueInadmissibleWorkloads(
 		return true
 	}
 
-	return features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew)
+	if features.Enabled(features.PriorityBoost) && podPriorityBoostChanged(objectOld, objectNew) {
+		return true
+	}
+
+	return features.Enabled(features.ElasticDeployments) &&
+		prevStatus == workload.StatusAdmitted && status == workload.StatusAdmitted &&
+		workloadslicing.RolloutReleasableCountIncreased(objectOld, objectNew)
 }
 
 func podPriorityBoostChanged(oldWl, newWl *kueue.Workload) bool {

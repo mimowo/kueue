@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"k8s.io/utils/ptr"
@@ -335,6 +336,7 @@ func (e *entry) markAssumed() {
 func (e *entry) recordAssignment(r assignmentResult) {
 	e.assignment = r.assignment
 	e.preemptionTargets = r.targets
+	e.donorTransfers = r.donorTransfers
 	e.retryAt = cmputil.EarliestTime(e.retryAt, r.retryAt)
 	e.inadmissibleMsg = appendBlockingLimitMessage(e.assignment.Message(), r.blockingLimit)
 	e.FlavorScanState = &e.assignment.FlavorScanState
@@ -429,11 +431,12 @@ func (s *Scheduler) schedule(ctx context.Context) wait.SpeedSignal {
 	// of other clusterQueues.
 	phaseStartTime = s.clock.Now()
 	preemptedWorkloads := make(preemption.PreemptedWorkloads)
+	transferredDonors := sets.New[workload.Reference]()
 	skippedPreemptions := make(map[kueue.ClusterQueueReference]int)
 	refill := s.newRefillPass(iterator, snapshot)
 	for iterator.hasNext() {
 		e := iterator.pop()
-		s.processEntry(ctx, e, snapshot, preemptedWorkloads, skippedPreemptions)
+		s.processEntry(ctx, e, snapshot, preemptedWorkloads, transferredDonors, skippedPreemptions)
 		refill.afterEntryProcessed(ctx, e)
 	}
 
@@ -508,6 +511,7 @@ func (s *Scheduler) processEntry(
 	e *entry,
 	snapshot *schdcache.Snapshot,
 	preemptedWorkloads preemption.PreemptedWorkloads,
+	transferredDonors sets.Set[workload.Reference],
 	skippedPreemptions map[kueue.ClusterQueueReference]int,
 ) {
 	cq := snapshot.ClusterQueue(e.ClusterQueue)
@@ -519,6 +523,13 @@ func (s *Scheduler) processEntry(
 	log.V(3).Info("Attempting to schedule workload")
 
 	if s.skipForAdmittedVariant(log, e, snapshot, cq) {
+		return
+	}
+
+	if hasTransferredDonor(transferredDonors, e.preemptionTargets, e.donorTransfers) {
+		e.markSkipped("Workload has overlapping preemption targets with another workload")
+		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
+		skippedPreemptions[cq.Name]++
 		return
 	}
 
@@ -571,6 +582,7 @@ func (s *Scheduler) processEntry(
 		return
 	}
 	preemptedWorkloads.Insert(e.preemptionTargets)
+	recordTransferredDonors(transferredDonors, e.donorTransfers)
 	bookUsage(ctx, log, snapshot, cq, e)
 
 	// Filter out the old workload slice from the preemption targets.
@@ -722,7 +734,7 @@ func skipOverlappingOrNoLongerFits(
 	skippedPreemptions map[kueue.ClusterQueueReference]int,
 ) bool {
 	// We skip multiple-preemptions per cohort if any of the targets are overlapping.
-	if preemptedWorkloads.HasAny(e.preemptionTargets) {
+	if preemptedWorkloads.HasAny(e.preemptionTargets) || preemptedWorkloads.HasAny(donorTransferTargets(e.donorTransfers)) {
 		e.markSkipped("Workload has overlapping preemption targets with another workload")
 		e.quotaReservedReason = kueue.WorkloadQuotaReservedReasonWaitingForQuota
 		skippedPreemptions[cqName]++
@@ -932,6 +944,7 @@ type entry struct {
 	inadmissibleMsg      string
 	requeueReason        qcache.RequeueReason
 	preemptionTargets    []*preemption.Target
+	donorTransfers       []workloadslicing.RolloutDonorTransfer
 	retryAt              *time.Time
 	clusterQueueSnapshot *schdcache.ClusterQueueSnapshot
 	quotaReservedReason  string
@@ -973,7 +986,11 @@ func (e *entry) bookedUsage(log logr.Logger) (workload.Usage, *workload.Info) {
 
 func (e *entry) checkFits(log logr.Logger, snapshot *schdcache.Snapshot, cq *schdcache.ClusterQueueSnapshot, preemptedWorkloads preemption.PreemptedWorkloads) schdcache.FitsCheck {
 	usage, _ := e.bookedUsage(log)
-	return fits(snapshot, cq, &usage, preemptedWorkloads, e.preemptionTargets)
+	targets := e.preemptionTargets
+	if len(e.donorTransfers) > 0 {
+		targets = append(slices.Clone(targets), donorTransferTargets(e.donorTransfers)...)
+	}
+	return fits(snapshot, cq, &usage, preemptedWorkloads, targets)
 }
 
 // checkFitsWithDevices is checkFits that, with KueueDRADeviceFeasibility on, also treats
@@ -1006,6 +1023,11 @@ func bookUsage(ctx context.Context, log logr.Logger, snapshot *schdcache.Snapsho
 		if !features.Enabled(features.ElasticJobsViaWorkloadSlicesWithTAS) {
 			snapshot.AddUsage(cq, workload.Usage{TAS: replaced.TASUsage()})
 		}
+	}
+	if len(e.donorTransfers) > 0 && e.assignment.RepresentativeMode() == flavorassigner.Fit {
+		// Commit transferred donor reductions to this cycle's snapshot without
+		// reverting so subsequent entries in the same cycle see the exact net usage.
+		snapshot.SimulateWorkloadRemoval(donorWorkloadReplacements(e.donorTransfers))
 	}
 	snapshot.AddUsage(cq, usage)
 	// TAS usage does not carry devices, so they are taken on their own.
@@ -1173,6 +1195,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 	}
 	if needsOverlapRecompute && e.assignment.RepresentativeMode() == flavorassigner.Fit {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+		e.donorTransfers = nil
 		e.waitingForOverlappingPreemptions = true
 	}
 	// The recomputed Fit assumed earlier preemptions completed. Defer it unless the
@@ -1181,6 +1204,7 @@ func (s *Scheduler) updateAssignmentIfNeeded(
 		e.assignment.RepresentativeMode() == flavorassigner.Fit &&
 		e.checkFitsWithDevices(ctx, log, snapshot, cq, nil) != schdcache.FitsCheckOk {
 		e.assignment.SetRepresentativeMode(flavorassigner.DeferredFit)
+		e.donorTransfers = nil
 		e.waitingForOtherPreemptionsBlockedByPreemptionLimits = true
 	}
 	fitsCheck = e.checkFitsWithDevices(ctx, log, snapshot, cq, preemptedWorkloads)
@@ -1304,6 +1328,7 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 	}
 
 	newWorkload := e.Obj.DeepCopy()
+	donorTransfers := e.donorTransfers
 	s.admissionRoutineWrapper.Run(func() {
 		err := s.patchWorkloadAdmission(ctx, log, newWorkload, cq, admission)
 		if err == nil {
@@ -1325,6 +1350,9 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 					log.Error(err, "Failed to finish old workload slice after admitting replacement; job reconciler will handle recovery")
 				}
 			}
+			if features.Enabled(features.ElasticDeployments) && len(donorTransfers) > 0 {
+				s.applyRolloutDonorTransfers(ctx, log, e.Obj, donorTransfers)
+			}
 			return
 		}
 		if !workload.NeedsSecondPass(e.Obj) || apierrors.IsNotFound(err) {
@@ -1337,6 +1365,13 @@ func (s *Scheduler) admit(ctx context.Context, e *entry, cq *schdcache.ClusterQu
 		} else {
 			// The workload still holds its reservation, so put back the version this pass read; this is skipped if an event already replaced or removed the entry.
 			s.cache.UpdateWorkloadIfUnchanged(ctx, log, e.Obj.DeepCopy(), workload.WithEffectivePodSpecs(e.EffectivePodSpecs))
+		}
+		for _, tr := range donorTransfers {
+			if tr.RetainedCount > 0 {
+				s.cache.UpdateWorkloadIfUnchanged(ctx, log, tr.Donor.Obj.DeepCopy())
+			} else {
+				s.cache.AddOrUpdateWorkload(ctx, log, tr.Donor.Obj.DeepCopy())
+			}
 		}
 		if s.shouldApplyEntryPenalty(e) {
 			s.updateEntryPenalty(log, e, subtract)
@@ -1435,6 +1470,16 @@ func (s *Scheduler) assumeWorkload(ctx context.Context, log logr.Logger, e *entr
 	}
 
 	e.markAssumed()
+	for _, tr := range e.donorTransfers {
+		if tr.RetainedCount == 0 {
+			_ = s.cache.DeleteWorkload(log, workload.Key(tr.Donor.Obj), tr.Donor.Obj)
+			continue
+		}
+		shrunk := tr.Donor.Obj.DeepCopy()
+		workload.ApplyPodSetCounts(shrunk, workload.PodSetsCounts{tr.PodSet: tr.RetainedCount})
+		workloadslicing.DecrementRolloutReleasableCount(shrunk, tr.ReduceBy)
+		s.cache.AddOrUpdateWorkload(ctx, log, shrunk)
+	}
 	log.V(3).Info("Workload assumed in the cache")
 
 	if s.shouldApplyEntryPenalty(e) {
@@ -1696,6 +1741,102 @@ func (s *Scheduler) replaceWorkloadSlice(ctx context.Context, oldQueue kueue.Clu
 	return nil
 }
 
+func donorTransferTargets(transfers []workloadslicing.RolloutDonorTransfer) []*preemption.Target {
+	if len(transfers) == 0 {
+		return nil
+	}
+	targets := make([]*preemption.Target, 0, len(transfers))
+	for i := range transfers {
+		tr := &transfers[i]
+		target := &preemption.Target{WorkloadInfo: tr.Donor}
+		if tr.ReducedInfo != nil {
+			target.PartialPreemption = &policy.PartialPreemptionTarget{
+				PodSet:        tr.PodSet,
+				RetainedCount: tr.RetainedCount,
+				ReducedInfo:   tr.ReducedInfo,
+			}
+		}
+		targets = append(targets, target)
+	}
+	return targets
+}
+
+func hasTransferredDonor(transferred sets.Set[workload.Reference], targets []*preemption.Target, transfers []workloadslicing.RolloutDonorTransfer) bool {
+	if len(transferred) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if t != nil && t.WorkloadInfo != nil && transferred.Has(workload.Key(t.WorkloadInfo.Obj)) {
+			return true
+		}
+	}
+	for i := range transfers {
+		if transferred.Has(workload.Key(transfers[i].Donor.Obj)) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordTransferredDonors(transferred sets.Set[workload.Reference], transfers []workloadslicing.RolloutDonorTransfer) {
+	if transferred == nil {
+		return
+	}
+	for i := range transfers {
+		transferred.Insert(workload.Key(transfers[i].Donor.Obj))
+	}
+}
+
+func donorWorkloadReplacements(transfers []workloadslicing.RolloutDonorTransfer) []schdcache.WorkloadReplacement {
+	replacements := make([]schdcache.WorkloadReplacement, 0, len(transfers))
+	for i := range transfers {
+		replacements = append(replacements, schdcache.WorkloadReplacement{
+			Full:    transfers[i].Donor,
+			Reduced: transfers[i].ReducedInfo,
+		})
+	}
+	return replacements
+}
+
+// applyRolloutDonorTransfers shrinks or finishes sibling donor Workloads whose
+// excess rollout quota was atomically transferred to newWorkload.
+func (s *Scheduler) applyRolloutDonorTransfers(
+	ctx context.Context,
+	log logr.Logger,
+	newWorkload *kueue.Workload,
+	transfers []workloadslicing.RolloutDonorTransfer,
+) {
+	for _, tr := range transfers {
+		donorKey := client.ObjectKeyFromObject(tr.Donor.Obj)
+		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			fresh := &kueue.Workload{}
+			if err := s.client.Get(ctx, donorKey, fresh); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if workload.IsFinished(fresh) || !workload.HasQuotaReservation(fresh) {
+				return nil
+			}
+			curCounts := workload.ExtractPodSetCountsFromWorkload(fresh)
+			curCount := curCounts[tr.PodSet]
+			if curCount <= tr.RetainedCount {
+				return nil
+			}
+			if tr.RetainedCount == 0 {
+				msg := fmt.Sprintf("Quota transferred to sibling workload %s/%s during rollout", newWorkload.Namespace, newWorkload.Name)
+				return workload.Finish(ctx, s.client, fresh, kueue.WorkloadSliceReplaced, msg, s.clock)
+			}
+			reducedBy := curCount - tr.RetainedCount
+			workload.ApplyPodSetCounts(fresh, workload.PodSetsCounts{tr.PodSet: tr.RetainedCount})
+			workloadslicing.DecrementRolloutReleasableCount(fresh, reducedBy)
+			return s.client.Update(ctx, fresh)
+		})
+		if err != nil {
+			log.Error(err, "Failed to shrink rollout donor workload after admission; ReplicaSet reconciler will handle recovery",
+				"donorWorkload", donorKey, "retainedCount", tr.RetainedCount)
+		}
+	}
+}
+
 type usageOp int
 
 const (
@@ -1872,6 +2013,8 @@ type assignmentResult struct {
 	assignment flavorassigner.Assignment
 	// targets are the workloads to preempt for the assignment to fit.
 	targets []*preemption.Target
+	// donorTransfers are same-group rollout donor reductions used for this assignment.
+	donorTransfers []workloadslicing.RolloutDonorTransfer
 	// retryAt is the earliest time at which a preemption candidate skipped
 	// during the computation may become eligible. It is set even when the
 	// workload can fit.
@@ -1884,7 +2027,7 @@ type assignmentResult struct {
 // getAssignments computes the assignment of the workload, and adds what the
 // Preemptor recorded about the preemption candidates it skipped on the way.
 func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignmentResult, error) {
-	plan, err := s.computeAssignmentPlan(ctx, log, wl, snap)
+	plan, donorTransfers, err := s.computeAssignmentPlan(ctx, log, wl, snap)
 	// Always drain the Preemptor so what it recorded for a skipped flavor doesn't
 	// leak across calls. Keep retryAt even when the workload fits (plan.CanFit())
 	// or fails with an assignment error so the earliest re-evaluation time across
@@ -1895,7 +2038,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 	if err != nil {
 		return result, err
 	}
-	result.assignment, result.targets = *plan.Assignment, plan.PreemptionTargets
+	result.assignment, result.targets, result.donorTransfers = *plan.Assignment, plan.PreemptionTargets, donorTransfers
 	// A limit which blocked a flavor that the workload does not end up needing
 	// explains nothing, so report it only when the workload cannot fit.
 	if !plan.CanFit() {
@@ -1907,7 +2050,7 @@ func (s *Scheduler) getAssignments(ctx context.Context, log logr.Logger, wl *wor
 // computeAssignmentPlan runs the flavor assigner and the assignment planner of
 // the ClusterQueue for the workload, falling back to partial admission when the
 // workload cannot fit in full.
-func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignment.Plan, error) {
+func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, wl *workload.Info, snap *schdcache.Snapshot) (assignment.Plan, []workloadslicing.RolloutDonorTransfer, error) {
 	cq := snap.ClusterQueue(wl.ClusterQueue)
 	// The flavor scan resumes from the progress recorded in FlavorScanState, so it has to be
 	// dropped once it no longer describes the current state. Deciding that here rather than
@@ -1920,6 +2063,19 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 		wl.FlavorScanState = nil
 	}
 
+	donors := workloadslicing.RolloutDonors(wl, snap)
+	var revertDonors func()
+	if len(donors) > 0 {
+		donorReplacements := make([]schdcache.WorkloadReplacement, 0, len(donors))
+		for i := range donors {
+			donorReplacements = append(donorReplacements, schdcache.WorkloadReplacement{
+				Full:    donors[i].Info,
+				Reduced: donors[i].MaxReducedInfo,
+			})
+		}
+		revertDonors = snap.SimulateWorkloadRemoval(donorReplacements)
+	}
+
 	slicePreemptTargets, replaceableWorkloadSlice := workloadslicing.ReplacedWorkloadSlice(wl, snap)
 	flvAssigner := flavorassigner.New(
 		wl, cq, snap.ResourceFlavors, fairsharing.Enabled(s.fairSharing), preemption.NewOracle(s.preemptor, snap),
@@ -1928,7 +2084,10 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 
 	planner, err := plannerfactory.NewPlanner(log, wl, cq, snap, s.preemptor, flvAssigner)
 	if err != nil {
-		return assignment.Plan{}, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
+		if revertDonors != nil {
+			revertDonors()
+		}
+		return assignment.Plan{}, nil, fmt.Errorf("failed to resolve assignment planner for workload %s: %w", client.ObjectKeyFromObject(wl.Obj), err)
 	}
 
 	initialAssignment := flvAssigner.AssignFlavors(ctx, log, nil)
@@ -1961,13 +2120,22 @@ func (s *Scheduler) computeAssignmentPlan(ctx context.Context, log logr.Logger, 
 		}
 	}
 
+	if revertDonors != nil {
+		revertDonors()
+	}
+
+	var donorTransfers []workloadslicing.RolloutDonorTransfer
+	if len(donors) > 0 && assignmentPlan.CanFit() && assignmentPlan.Assignment.RepresentativeMode() == flavorassigner.Fit {
+		donorTransfers = workloadslicing.ComputeDonorTransfers(cq, assignmentPlan.Assignment.Usage.Quota.Assigned, donors)
+	}
+
 	if assignmentPlan.CanFit() {
 		assignmentPlan.PreemptionTargets = append(slicePreemptTargets, assignmentPlan.PreemptionTargets...)
 	}
 	if features.Enabled(features.UnadmittedWorkloadsObservability) {
 		assignmentPlan.Assignment.ResolveNoFitReason(cq)
 	}
-	return assignmentPlan, assignmentPlan.Error
+	return assignmentPlan, donorTransfers, assignmentPlan.Error
 }
 
 // effectiveReducerPodSets swaps in the live predecessor's granted count (by PodSet name) as the

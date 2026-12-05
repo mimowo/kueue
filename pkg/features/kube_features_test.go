@@ -437,6 +437,31 @@ func TestFeatureGateDependencies(t *testing.T) {
 			},
 			wantErr: cmpopts.AnyError,
 		},
+
+		"ElasticDeployments: disabled by default": {
+			feature: ElasticDeployments,
+			wantEnabled: map[featuregate.Feature]bool{
+				ElasticDeployments: false,
+			},
+		},
+		"ElasticDeployments: enabled with its dependencies": {
+			feature: ElasticDeployments,
+			set: map[string]bool{
+				string(ElasticDeployments):           true,
+				string(ElasticJobsViaWorkloadSlices): true,
+			},
+			wantEnabled: map[featuregate.Feature]bool{
+				ElasticDeployments: true,
+			},
+		},
+		"ElasticDeployments: requires ElasticJobsViaWorkloadSlices": {
+			feature: ElasticDeployments,
+			set: map[string]bool{
+				string(ElasticDeployments):           true,
+				string(ElasticJobsViaWorkloadSlices): false,
+			},
+			wantErr: cmpopts.AnyError,
+		},
 	}
 
 	for name, tc := range testCases {

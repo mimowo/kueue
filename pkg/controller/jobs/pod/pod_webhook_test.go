@@ -40,8 +40,11 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	"sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	kubeflowjobs "sigs.k8s.io/kueue/pkg/controller/jobs/kubeflow/jobs"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/mpijob"
@@ -51,6 +54,7 @@ import (
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
+	testingdeployment "sigs.k8s.io/kueue/pkg/util/testingjobs/deployment"
 	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
 	testingmpijob "sigs.k8s.io/kueue/pkg/util/testingjobs/mpijob"
 	"sigs.k8s.io/kueue/pkg/util/testingjobs/paddlejob"
@@ -58,6 +62,7 @@ import (
 	testingpytorchjob "sigs.k8s.io/kueue/pkg/util/testingjobs/pytorchjob"
 	testingtfjob "sigs.k8s.io/kueue/pkg/util/testingjobs/tfjob"
 	testingxgboostjob "sigs.k8s.io/kueue/pkg/util/testingjobs/xgboostjob"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 func TestDefault(t *testing.T) {
@@ -787,6 +792,44 @@ func TestDefault(t *testing.T) {
 				TopologySchedulingGate().
 				RoleHash("a9f06f3a").
 				KueueFinalizer().
+				Obj(),
+		},
+		"pod owned by elastic deployment gets elastic scheduling gate and slice metadata": {
+			featureGates: map[featuregate.Feature]bool{features.ElasticDeployments: true},
+			enableIntegrations: []string{
+				deployment.FrameworkName,
+				FrameworkName,
+			},
+			initObjects: []client.Object{
+				defaultNamespace,
+				testingdeployment.MakeDeployment("web", defaultNamespace.Name).
+					UID("dep-uid").
+					Queue("lq").
+					SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+					Obj(),
+				&appsv1.ReplicaSet{
+					Name:      "web-rs1",
+					Namespace: defaultNamespace.Name,
+					UID:       "web-rs1",
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: appsv1.SchemeGroupVersion.String(),
+						Kind:       "Deployment",
+						Name:       "web",
+						UID:        "dep-uid",
+						Controller: new(true),
+					}},
+				},
+			},
+			pod: testingpod.MakePod("web-rs1-pod", defaultNamespace.Name).
+				Queue("lq").
+				OwnerReference("web-rs1", deploymentconstants.ReplicaSetGVK).
+				Obj(),
+			want: testingpod.MakePod("web-rs1-pod", defaultNamespace.Name).
+				Queue("lq").
+				OwnerReference("web-rs1", deploymentconstants.ReplicaSetGVK).
+				Gate(kueue.ElasticJobSchedulingGate).
+				Annotation(kueue.WorkloadSliceNameAnnotation, jobframework.GetWorkloadNameForOwnerWithGVK("web-rs1", "web-rs1", deploymentconstants.ReplicaSetGVK)).
+				Label(kueueconstants.PodSetLabel, string(kueue.DefaultPodSetName)).
 				Obj(),
 		},
 	}
@@ -1718,6 +1761,7 @@ func newTestIntegrationManager(t *testing.T) *jobframework.IntegrationManager {
 	manager := jobframework.NewIntegrationManager()
 	for _, registerIntegration := range []func(*jobframework.IntegrationManager) error{
 		RegisterIntegration,
+		deployment.RegisterIntegration,
 		workloadjob.RegisterIntegration,
 		kubeflowjobs.RegisterIntegrations,
 		mpijob.RegisterIntegration,
