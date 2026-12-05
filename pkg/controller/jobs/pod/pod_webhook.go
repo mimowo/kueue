@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,10 +37,12 @@ import (
 	ctrlconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobframeworktas "sigs.k8s.io/kueue/pkg/controller/jobframework/tas"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utilpod "sigs.k8s.io/kueue/pkg/util/pod"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 var (
@@ -150,8 +153,24 @@ func (w *PodWebhook) Default(ctx context.Context, obj *corev1.Pod) error {
 
 		// Do not suspend a Pod whose owner is already managed by Kueue
 		ancestorJob, err := w.integrationManager.FindAncestorJobManagedByKueue(ctx, w.client, pod.Object(), w.manageJobsWithoutQueueName)
-		if err != nil || ancestorJob != nil {
+		if err != nil {
 			return err
+		}
+		isMarkedNativeElastic := features.Enabled(features.ElasticDeployments) &&
+			obj.Annotations[deploymentconstants.NativeElasticPodAnnotation] == "true"
+		if ancestorJob != nil {
+			if dep, ok := ancestorJob.(*appsv1.Deployment); ok && features.Enabled(features.ElasticDeployments) && workloadslicing.Enabled(dep) {
+				return w.defaultElasticDeploymentPod(obj, dep)
+			}
+			if isMarkedNativeElastic {
+				return fmt.Errorf("pod %s/%s is marked for native elastic Deployment management, but resolved ancestor %s is not a native elastic Deployment",
+					obj.Namespace, obj.Name, client.ObjectKeyFromObject(ancestorJob))
+			}
+			return nil
+		}
+		if isMarkedNativeElastic {
+			return fmt.Errorf("failed to resolve owning native elastic Deployment for pod %s/%s: %w",
+				obj.Namespace, obj.Name, jobframework.ErrWorkloadOwnerNotFound)
 		}
 
 		// Local queue defaulting
@@ -205,6 +224,20 @@ func (w *PodWebhook) Default(ctx context.Context, obj *corev1.Pod) error {
 		pod.pod.DeepCopyInto(obj)
 	}
 
+	return nil
+}
+
+func (w *PodWebhook) defaultElasticDeploymentPod(obj *corev1.Pod, dep *appsv1.Deployment) error {
+	utilpod.Gate(obj, kueue.ElasticJobSchedulingGate)
+	if obj.Annotations == nil {
+		obj.Annotations = make(map[string]string, 2)
+	}
+	obj.Annotations[deploymentconstants.NativeElasticPodAnnotation] = "true"
+	obj.Annotations[kueue.WorkloadSliceNameAnnotation] = jobframework.GetWorkloadNameForOwnerWithGVK(
+		dep.Name,
+		deploymentconstants.OwnerUID(dep),
+		appsv1.SchemeGroupVersion.WithKind("Deployment"),
+	)
 	return nil
 }
 

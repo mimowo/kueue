@@ -910,7 +910,7 @@ func (a *FlavorAssigner) findFlavorForPodSets(
 	}
 
 	// We will only check against the flavors' labels for the resource.
-	for _, fName := range resourceGroup.Flavors {
+	for _, fName := range a.orderedFlavorsForPodSets(psIDs, resName, resourceGroup.Flavors) {
 		if a.skipFlavor(log, fName, psIDs, resName, triedFlavors, status) {
 			continue
 		}
@@ -967,6 +967,58 @@ type flavorEvaluation struct {
 	maxBorrow    int
 	quotaReasons []string
 	noFitReason  string
+}
+
+// orderedFlavorsForPodSets returns the candidate flavors for evaluating psIDs.
+// For a newly introduced PodSet in an elastic replacement slice (absent from
+// replaceWorkloadSlice), flavors already assigned to active (Count > 0) PodSets
+// in the replaced slice are tried first (preserving ClusterQueue order),
+// followed by the remaining flavors. This keeps template-changing rollouts
+// coherent on the flavor where the Workload is already running unless that
+// flavor cannot match or fit the new PodSet.
+func (a *FlavorAssigner) orderedFlavorsForPodSets(
+	psIDs []int,
+	resName corev1.ResourceName,
+	flavors []kueue.ResourceFlavorReference,
+) []kueue.ResourceFlavorReference {
+	if !features.Enabled(features.ElasticJobsViaWorkloadSlices) || a.replaceWorkloadSlice == nil || len(flavors) <= 1 {
+		return flavors
+	}
+	hasNewPodSet := false
+	for _, psID := range psIDs {
+		if podSetResourcesByName(a.replaceWorkloadSlice.TotalRequests, a.wl.Obj.Spec.PodSets[psID].Name) == nil {
+			hasNewPodSet = true
+			break
+		}
+	}
+	if !hasNewPodSet {
+		return flavors
+	}
+	preferred := sets.New[kueue.ResourceFlavorReference]()
+	for i := range a.replaceWorkloadSlice.TotalRequests {
+		oldPS := &a.replaceWorkloadSlice.TotalRequests[i]
+		if oldPS.Count <= 0 {
+			continue
+		}
+		if fName, ok := oldPS.Flavors[resName]; ok && fName != "" {
+			preferred.Insert(fName)
+		}
+	}
+	if preferred.Len() == 0 {
+		return flavors
+	}
+	ordered := make([]kueue.ResourceFlavorReference, 0, len(flavors))
+	for _, fName := range flavors {
+		if preferred.Has(fName) {
+			ordered = append(ordered, fName)
+		}
+	}
+	for _, fName := range flavors {
+		if !preferred.Has(fName) {
+			ordered = append(ordered, fName)
+		}
+	}
+	return ordered
 }
 
 // skipFlavor reports whether fName should not be evaluated for the PodSets,

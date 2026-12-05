@@ -9772,3 +9772,112 @@ func TestAssignment_DemoteTo(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementSliceNewPodSetPrefersExistingFlavor(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+
+	resourceFlavors := map[kueue.ResourceFlavorReference]*kueue.ResourceFlavor{
+		"f1": utiltestingapi.MakeResourceFlavor("f1").NodeLabel("pool", "f1").Obj(),
+		"f2": utiltestingapi.MakeResourceFlavor("f2").NodeLabel("pool", "f2").Obj(),
+	}
+
+	makeCQ := func(f1CPU, f2CPU string, oldWl *kueue.Workload) (*schdcache.ClusterQueueSnapshot, *workload.Info) {
+		t.Helper()
+		_, log := utiltesting.ContextWithLog(t)
+		cq := utiltestingapi.MakeClusterQueue("cq").
+			ResourceGroup(
+				*utiltestingapi.MakeFlavorQuotas("f1").Resource(corev1.ResourceCPU, f1CPU).Obj(),
+				*utiltestingapi.MakeFlavorQuotas("f2").Resource(corev1.ResourceCPU, f2CPU).Obj(),
+			).
+			Obj()
+		cache := schdcache.New(utiltesting.NewClientBuilder().Build())
+		for _, rf := range resourceFlavors {
+			cache.AddOrUpdateResourceFlavor(log, rf)
+		}
+		if err := cache.AddClusterQueue(t.Context(), cq); err != nil {
+			t.Fatalf("AddClusterQueue() error = %v", err)
+		}
+		cache.AddOrUpdateWorkload(t.Context(), log, oldWl)
+		snap, err := cache.Snapshot(t.Context())
+		if err != nil {
+			t.Fatalf("Snapshot() error = %v", err)
+		}
+		cqSnap := snap.ClusterQueue("cq")
+		return cqSnap, cqSnap.Workloads[workload.Key(oldWl)]
+	}
+
+	now := time.Now().Truncate(time.Second)
+	oldWl := utiltestingapi.MakeWorkload("old", "default").
+		Annotation(constants.ElasticJobAnnotation, "true").
+		PodSets(*utiltestingapi.MakePodSet("ps-v1", 4).Request(corev1.ResourceCPU, "500m").Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment("ps-v1").
+					Assignment(corev1.ResourceCPU, "f2", "2").
+					Count(4).
+					Obj()).
+				Obj(),
+			now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	cases := map[string]struct {
+		f1CPU      string
+		f2CPU      string
+		newPS      kueue.PodSet
+		wantFlavor kueue.ResourceFlavorReference
+	}{
+		"new PodSet prefers existing slice flavor f2 even when f1 has free quota (SC15)": {
+			f1CPU:      "1",
+			f2CPU:      "2400m",
+			newPS:      *utiltestingapi.MakePodSet("ps-v2", 1).Request(corev1.ResourceCPU, "600m").Obj(),
+			wantFlavor: "f2",
+		},
+		"new PodSet falls back to f1 when existing flavor f2 cannot fit": {
+			f1CPU:      "1",
+			f2CPU:      "2",
+			newPS:      *utiltestingapi.MakePodSet("ps-v2", 1).Request(corev1.ResourceCPU, "600m").Obj(),
+			wantFlavor: "f1",
+		},
+		"new PodSet falls back to f1 when nodeSelector excludes existing flavor f2": {
+			f1CPU: "1",
+			f2CPU: "2400m",
+			newPS: *utiltestingapi.MakePodSet("ps-v2", 1).
+				Request(corev1.ResourceCPU, "600m").
+				NodeSelector(map[string]string{"pool": "f1"}).
+				Obj(),
+			wantFlavor: "f1",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, log := utiltesting.ContextWithLog(t)
+			cqSnap, oldInfo := makeCQ(tc.f1CPU, tc.f2CPU, oldWl)
+			newWl := utiltestingapi.MakeWorkload("new", "default").
+				Annotation(constants.ElasticJobAnnotation, "true").
+				Annotation(constants.WorkloadSliceReplacementForAnnotation, string(workload.Key(oldWl))).
+				PodSets(
+					*utiltestingapi.MakePodSet("ps-v1", 3).Request(corev1.ResourceCPU, "500m").Obj(),
+					tc.newPS,
+				).
+				Obj()
+			newInfo := workload.NewInfo(log, newWl)
+			assigner := New(newInfo, cqSnap, resourceFlavors, false, &testOracle{}, oldInfo,
+				configapi.QuotaCheckBlockUndeclared, resources.NewResourceFormatter(), 1)
+			assignment := assigner.AssignFlavors(ctx, log, nil)
+			if got := assignment.RepresentativeMode(); got != Fit {
+				t.Fatalf("RepresentativeMode() = %v, want Fit (status: %v)", got, assignment.Message())
+			}
+			psAssign := assignment.PodSetAssignmentByName("ps-v2")
+			if psAssign == nil {
+				t.Fatalf("missing assignment for ps-v2")
+			}
+			gotFlavor := psAssign.Flavors[corev1.ResourceCPU].Name
+			if gotFlavor != tc.wantFlavor {
+				t.Errorf("ps-v2 CPU flavor = %q, want %q", gotFlavor, tc.wantFlavor)
+			}
+		})
+	}
+}

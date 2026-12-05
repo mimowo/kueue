@@ -188,15 +188,42 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 	if err != nil {
 		return nil, err
 	}
-	var latestAdmittedWl *kueue.Workload
+	return selectLatestUnreplaced(wls), nil
+}
+
+// selectLatestUnreplaced picks the newest workload from wls (by CreationTimestamp,
+// breaking ties by UID) that is not replaced by another slice in wls, falling back
+// to the overall newest slice if every slice is targeted.
+func selectLatestUnreplaced(wls []kueue.Workload) *kueue.Workload {
+	replaced := sets.New[workload.Reference]()
 	for i := range wls {
-		wl := &wls[i]
-		if latestAdmittedWl == nil || wl.CreationTimestamp.After(latestAdmittedWl.CreationTimestamp.Time) ||
-			(wl.CreationTimestamp.Equal(&latestAdmittedWl.CreationTimestamp) && cmp.Compare(wl.UID, latestAdmittedWl.UID) > 0) {
-			latestAdmittedWl = wl
+		if key := ReplacementForKey(&wls[i]); key != nil {
+			replaced.Insert(*key)
 		}
 	}
-	return latestAdmittedWl, nil
+	newer := func(a, b *kueue.Workload) bool {
+		if b == nil {
+			return true
+		}
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c > 0
+		}
+		return cmp.Compare(a.UID, b.UID) >= 0
+	}
+	var latest, fallback *kueue.Workload
+	for i := range wls {
+		wl := &wls[i]
+		if newer(wl, fallback) {
+			fallback = wl
+		}
+		if !replaced.Has(workload.Key(wl)) && newer(wl, latest) {
+			latest = wl
+		}
+	}
+	if latest != nil {
+		return latest
+	}
+	return fallback
 }
 
 // PreviousAdmittedPodSetCounts returns the effective PodSet counts of the
@@ -276,12 +303,17 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 	if err != nil {
 		return nil, err
 	}
-	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
-			return &workloads[i], nil
-		}
-	}
-	return nil, nil
+	return SelectLatestActiveWorkload(workloads), nil
+}
+
+// SelectLatestActiveWorkload selects the newest non-evicted quota-reserved
+// workload slice from workloads, preferring slices that have not been replaced
+// by another active slice when two slices share the same creation second.
+func SelectLatestActiveWorkload(workloads []kueue.Workload) *kueue.Workload {
+	active := slicesutil.Pick(workloads, func(wl *kueue.Workload) bool {
+		return workload.HasQuotaReservation(wl) && !workload.IsEvicted(wl)
+	})
+	return selectLatestUnreplaced(active)
 }
 
 // ScaledDown returns true if the new pod sets represent a scale-down operation.
@@ -346,12 +378,15 @@ func replacementTarget(wl *kueue.Workload) *workload.Reference {
 //   - When no non-evicted admitted workload exists, the newest non-evicted
 //     workload is kept
 //   - Evicted workloads are always finished (they hold quota that must be released)
+//
+// It returns the selected slice to reconcile along with the retained
+// quota-reserved slice (if any).
 func normalizeActiveSlices(
 	ctx context.Context,
 	clnt client.Client,
 	clk clock.Clock,
 	workloads []kueue.Workload,
-) (*kueue.Workload, error) {
+) (*kueue.Workload, *kueue.Workload, error) {
 	log := ctrl.LoggerFrom(ctx)
 
 	// Index replacements by the workload they replace. On duplicate claims
@@ -432,7 +467,7 @@ func normalizeActiveSlices(
 		if cancelPendingReplacement && wl == pendingReplacement {
 			log.V(2).Info("Deleting withdrawn scale-up replacement", "workload", workload.Key(wl))
 			if _, err := workload.Delete(ctx, clnt, wl); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -441,12 +476,12 @@ func normalizeActiveSlices(
 			reason, message = kueue.WorkloadSliceReplaced, "Replaced to accommodate a new workload slice"
 		}
 		if err := workload.Finish(ctx, clnt, wl, reason, message, clk); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		log.V(3).Info("Finished workload slice", "workload", klog.KObj(wl), "reason", reason)
 	}
 
-	return selectedWorkload, nil
+	return selectedWorkload, latestWithQuotaReservation, nil
 }
 
 // ReplacedWorkloadSlice returns the replacement workload slice for the given workload `wl`

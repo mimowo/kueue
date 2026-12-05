@@ -159,6 +159,13 @@ func TestReconcileGenericJobQueueAndPriority(t *testing.T) {
 			queue: "new-queue", class: "high", slicing: true, retainedSlice: true,
 			retainedCurrentClass: true, wantWrites: 2,
 		},
+		"unsuspended pending elastic job without active pods moves queue": {
+			queue: "new-queue", class: "low", running: true, slicing: true, wantWrites: 1,
+		},
+		"unsuspended pending replacement slice does not move queue": {
+			queue: "new-queue", class: "high", running: true, slicing: true, retainedSlice: true,
+			wantQueue: "old-queue", wantWrites: 2,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -21,7 +21,6 @@ import (
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -47,7 +46,7 @@ func (m *IntegrationManager) ApplyDefaultForSuspend(ctx context.Context, job Gen
 	// The job reconciler skips every job in a namespace that
 	// managedJobsNamespaceSelector doesn't match, even with a queue name, so a
 	// job suspended there would stay suspended.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -69,7 +68,7 @@ func (m *IntegrationManager) ApplyDefaultLocalQueue(
 	}
 	// Reached only when the label is about to be set, so an object that is not a
 	// candidate costs no Namespace read.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -133,7 +132,7 @@ func (m *IntegrationManager) ApplyDefaultWorkloadPriorityClass(
 	}
 	// Reached only when the label is about to be set, so an object that is not a
 	// candidate costs no Namespace read.
-	managed, err := namespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, jobObj.GetNamespace(), managedJobsNamespaceSelector)
 	if err != nil {
 		return err
 	}
@@ -149,6 +148,27 @@ func (m *IntegrationManager) ApplyDefaultWorkloadPriorityClass(
 	return nil
 }
 
+// QueueUsesMultiKueue reports whether localQueueName in namespace resolves to a
+// ClusterQueue with a MultiKueue admission check in cache. A nil cache or empty
+// queue name returns false.
+func QueueUsesMultiKueue(cache *schdcache.Cache, namespace string, localQueueName kueue.LocalQueueName) bool {
+	if cache == nil || localQueueName == "" {
+		return false
+	}
+	// Use the cache: the queue manager drops held LocalQueues, and the job
+	// would otherwise miss MultiKueue defaulting at creation time.
+	clusterQueueName, ok := cache.ClusterQueueForLocalQueue(utilqueue.NewLocalQueueReference(namespace, localQueueName))
+	if !ok {
+		return false
+	}
+	for _, admissionCheck := range cache.AdmissionChecksForClusterQueue(clusterQueueName) {
+		if admissionCheck.Controller == kueue.MultiKueueControllerName {
+			return true
+		}
+	}
+	return false
+}
+
 // ApplyDefaultForManagedBy hands a job whose LocalQueue uses a MultiKueue
 // ClusterQueue to the MultiKueue controller. A job in a namespace that
 // managedJobsNamespaceSelector doesn't match is left alone: Kueue doesn't
@@ -160,28 +180,15 @@ func ApplyDefaultForManagedBy(ctx context.Context, job GenericJob, cache *schdca
 		return nil
 	}
 	localQueueName, found := job.Object().GetLabels()[constants.QueueLabel]
-	if !found {
+	if !found || !QueueUsesMultiKueue(cache, job.Object().GetNamespace(), kueue.LocalQueueName(localQueueName)) {
 		return nil
 	}
-	// Use the cache: the queue manager drops held LocalQueues, and the job
-	// would otherwise miss managedBy, which is immutable after creation.
-	clusterQueueName, ok := cache.ClusterQueueForLocalQueue(utilqueue.NewLocalQueueReference(job.Object().GetNamespace(), kueue.LocalQueueName(localQueueName)))
-	if !ok {
-		log.V(5).Info("Cluster queue for local queue not found", "localQueue", klog.KRef(job.Object().GetNamespace(), localQueueName))
-		return nil
+	managed, err := NamespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
+	if err != nil || !managed {
+		return err
 	}
-	for _, admissionCheck := range cache.AdmissionChecksForClusterQueue(clusterQueueName) {
-		if admissionCheck.Controller != kueue.MultiKueueControllerName {
-			continue
-		}
-		managed, err := namespaceMatchesSelector(ctx, k8sClient, job.Object().GetNamespace(), managedJobsNamespaceSelector)
-		if err != nil || !managed {
-			return err
-		}
-		log.V(5).Info("Defaulting ManagedBy", "previousManagedBy", managedJob.ManagedBy(), "managedBy", kueue.MultiKueueControllerName)
-		managedJob.SetManagedBy(new(kueue.MultiKueueControllerName))
-		return nil
-	}
+	log.V(5).Info("Defaulting ManagedBy", "previousManagedBy", managedJob.ManagedBy(), "managedBy", kueue.MultiKueueControllerName)
+	managedJob.SetManagedBy(new(kueue.MultiKueueControllerName))
 	return nil
 }
 

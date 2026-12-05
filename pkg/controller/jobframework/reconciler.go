@@ -530,6 +530,9 @@ func (r *JobReconciler) loadJob(ctx context.Context, key *types.NamespacedName, 
 	if cJob, isComposable := job.(ComposableJob); isComposable {
 		return cJob.Load(ctx, r.client, key)
 	}
+	if lJob, hasCustomLoad := job.(JobWithCustomLoad); hasCustomLoad {
+		return lJob.Load(ctx, r.client, key)
+	}
 	obj := job.Object()
 	if err := r.client.Get(ctx, *key, obj); err != nil {
 		if client.IgnoreNotFound(err) != nil {
@@ -868,6 +871,11 @@ func (r *JobReconciler) reconcileNotAdmittedJob(ctx context.Context, job Generic
 		// unless this job is workload-slicing enabled. In workload-slicing we rely
 		// on pod-scheduling gate(s) to pause workload slice pods during the workload admission process.
 		if WorkloadSliceEnabled(job) {
+			if !workload.HasQuotaReservation(wl) && workloadslicing.ReplacementForKey(wl) == nil && !job.IsActive() {
+				if err := r.handleQueueNameChange(ctx, job, wl); err != nil {
+					return true, ctrl.Result{}, err
+				}
+			}
 			return true, ctrl.Result{}, nil
 		}
 		if err := r.stopJob(ctx, job, wl, StopReasonNotAdmitted, "Not admitted by cluster queue"); err != nil {
@@ -1026,7 +1034,8 @@ func (r *JobReconciler) updateWorkloadPriorityAndQueueName(ctx context.Context, 
 	prepareQueueNameChange := func(wl *kueue.Workload) {
 		// A reserved workload can still change its WorkloadPriorityClass, but
 		// cannot move queues. Do not let an illegal queue change block priority.
-		if !job.IsSuspended() || workload.IsAdmitted(wl) || workload.HasQuotaReservation(wl) ||
+		canMoveUnadmittedSlice := WorkloadSliceEnabled(job) && workloadslicing.ReplacementForKey(wl) == nil && !job.IsActive()
+		if (!job.IsSuspended() && !canMoveUnadmittedSlice) || workload.IsAdmitted(wl) || workload.HasQuotaReservation(wl) ||
 			workload.IsFinished(wl) || !wl.DeletionTimestamp.IsZero() {
 			return
 		}
@@ -1393,10 +1402,13 @@ func (r *JobReconciler) ensureOneWorkload(ctx context.Context, job GenericJob, o
 			}
 		}
 
-		// Workload slices allow modifications only to PodSet.Count.
-		// Any other changes will result in the slice being marked as incompatible,
-		// and the workload will fall back to being processed by the original ensureOneWorkload function.
-		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK())
+		// Workload slices allow modifications only to PodSet.Count unless the
+		// integration explicitly opts in to dynamic PodSets via
+		// JobWithDynamicWorkloadSlicePodSets. Any other changes mark the slice
+		// incompatible and fall back to the original ensureOneWorkload path.
+		dynJob, ok := job.(JobWithDynamicWorkloadSlicePodSets)
+		allowDynamicPodSets := ok && dynJob.SupportsDynamicWorkloadSlicePodSets()
+		wl, compatible, err := r.workloadSlices.EnsureWorkloadSlices(ctx, podSets, object, job.GVK(), allowDynamicPodSets)
 		if err != nil {
 			return nil, err
 		}
@@ -1900,8 +1912,8 @@ func (r *JobReconciler) ensurePrebuiltWorkloadInSync(ctx context.Context, wl *ku
 		err        error
 	)
 
-	if cj, implements := job.(ComposableJob); implements {
-		equivalent, err = cj.EquivalentToWorkload(ctx, r.client, wl)
+	if eqJob, implements := job.(JobWithCustomEquivalence); implements {
+		equivalent, err = eqJob.EquivalentToWorkload(ctx, r.client, wl)
 	} else {
 		equivalent, err = EquivalentToWorkload(ctx, r.client, job, wl)
 	}
@@ -2316,8 +2328,14 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 
 	switch len(workloadSlices) {
 	case 0:
-		// First workload - set origin name to itself.
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, wl.Name)
+		// First workload - set origin name to itself, or to the job-provided chain name.
+		originName := wl.Name
+		if provider, ok := job.(ElasticWorkloadSliceNameProvider); ok {
+			if name := provider.GetWorkloadSliceName(); name != "" {
+				originName = name
+			}
+		}
+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
 		return nil
 	case 1:
 		// Scale-up event - link to old slice and carry origin name.

@@ -264,10 +264,10 @@ func (g *wlGroup) removeUnsharedRemoteObjects(ctx context.Context, cluster strin
 
 // removeUnsharedObjects deletes remWl through rc, and the remote controller object on cluster
 // unless another workload of the job still uses it. A job with several workloads (e.g. a
-// LeaderWorkerSet with a workload per group) has a single remote controller object shared by
-// all of them.
+// LeaderWorkerSet with a workload per group) or an elastic workload slice chain has a single
+// remote controller object shared by all of them.
 func (g *wlGroup) removeUnsharedObjects(ctx context.Context, cluster string, rc *remoteClient, remWl *kueue.Workload) error {
-	if g.jobHasMultipleWorkloads() {
+	if g.jobHasMultipleWorkloads() || g.IsElasticWorkload() {
 		shared, err := g.hasOtherWorkloadsOnCluster(ctx, cluster)
 		if err != nil {
 			return err
@@ -299,22 +299,44 @@ func deleteRemoteWorkload(ctx context.Context, rc *remoteClient, remWl *kueue.Wo
 	return nil
 }
 
-// hasOtherWorkloadsOnCluster reports whether another workload of the same job, not being
-// deleted, finished, or evicted, is admitted on or nominated to the cluster. It reads the
-// local workloads only, so that no remote cluster is listed.
+// hasOtherWorkloadsOnCluster reports whether another workload of the same job
+// (either a sibling component workload or another slice in the same elastic
+// slice chain), not being deleted, finished, or evicted, is admitted on or
+// nominated to the cluster. It reads the local workloads only, so that no
+// remote cluster is listed.
 func (g *wlGroup) hasOtherWorkloadsOnCluster(ctx context.Context, cluster string) (bool, error) {
-	componentWorkloads, err := listComponentWorkloads(ctx, g.localClient, g.local)
-	if err != nil || componentWorkloads == nil {
-		return false, err
-	}
-	for i := range componentWorkloads.Items {
-		member := &componentWorkloads.Items[i]
+	isActiveSiblingOnCluster := func(member *kueue.Workload) bool {
 		if member.Name == g.local.Name || !member.DeletionTimestamp.IsZero() ||
-			workload.IsFinished(member) || !workload.HasQuotaReservation(member) {
-			continue
+			workload.IsFinished(member) || workload.IsEvicted(member) || !workload.HasQuotaReservation(member) {
+			return false
 		}
-		if workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster) {
-			return true, nil
+		return workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster)
+	}
+	if g.jobHasMultipleWorkloads() {
+		componentWorkloads, err := listComponentWorkloads(ctx, g.localClient, g.local)
+		if err != nil {
+			return false, err
+		}
+		if componentWorkloads != nil {
+			for i := range componentWorkloads.Items {
+				if isActiveSiblingOnCluster(&componentWorkloads.Items[i]) {
+					return true, nil
+				}
+			}
+		}
+	}
+	if g.IsElasticWorkload() {
+		sliceList := &kueue.WorkloadList{}
+		if err := g.localClient.List(ctx, sliceList,
+			client.InNamespace(g.local.Namespace),
+			client.MatchingFields{indexer.WorkloadSliceNameKey: workloadslicing.SliceName(g.local)},
+		); err != nil {
+			return false, err
+		}
+		for i := range sliceList.Items {
+			if isActiveSiblingOnCluster(&sliceList.Items[i]) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -400,10 +422,32 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 	}
 
 	// Avoid normal reconciliation on a replaced slice, which could delete or
-	// repoint a still-running remote job. It may nevertheless be the slice
-	// referenced by that worker when the job reaches a terminal state.
+	// repoint a still-running remote job. When the replaced slice was admitted on
+	// a worker, it may still be referenced there when the job reaches a terminal
+	// state. When the slice was replaced before ever reaching CheckStateReady on
+	// a worker, clean up any unadmitted remote Workload copies without touching
+	// the shared remote job.
 	if !isDeleted && workloadslicing.IsElasticWorkload(wl) && workloadslicing.IsReplaced(wl.Status) {
-		return reconcile.Result{}, w.syncReplacedSliceTerminalStatus(ctx, wl, mkAc.Name, adapter)
+		if mkAc.State == kueue.CheckStateReady {
+			return reconcile.Result{}, w.syncReplacedSliceTerminalStatus(ctx, wl, mkAc.Name, adapter)
+		}
+		var controllerName string
+		if adapter != nil {
+			controllerName = owner.Name
+		}
+		grp, err := w.readGroup(ctx, wl, mkAc.Name, adapter, controllerName)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		var errs []error
+		for cluster, remWl := range grp.remotes {
+			if remWl != nil && !workload.HasQuotaReservation(remWl) && !workload.IsAdmitted(remWl) {
+				if err := deleteRemoteWorkload(ctx, grp.remoteClients[cluster], remWl); err != nil {
+					errs = append(errs, fmt.Errorf("deleting superseded unadmitted remote workload on cluster %q: %w", cluster, err))
+				}
+			}
+		}
+		return reconcile.Result{}, errors.Join(errs...)
 	}
 
 	// Without an adapter, the remote controller objects are found through the remote workloads.

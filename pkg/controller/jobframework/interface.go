@@ -239,6 +239,14 @@ type JobWithCustomEquivalenceOptions interface {
 	CustomEquivalenceOptions(ctx context.Context, c client.Client, wl *kueue.Workload) []equality.ComparePodSetsOption
 }
 
+// JobWithCustomEquivalence is an optional interface for jobs that define their
+// own equivalence check against a Workload (for example, elastic Deployments
+// whose PodSets are matched by scheduling shape rather than exact container specs).
+type JobWithCustomEquivalence interface {
+	// EquivalentToWorkload checks whether the provided workload is equivalent to the job.
+	EquivalentToWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error)
+}
+
 // JobWithCustomWorkloadActivation is an optional interface that should be implemented
 // by generic jobs when custom logic is needed to determine whether the workload is active.
 type JobWithCustomWorkloadActivation interface {
@@ -275,12 +283,35 @@ type JobWithCustomAnnotations interface {
 	GetCustomAnnotations(ctx context.Context, c client.Client) (map[string]string, error)
 }
 
+// JobWithCustomLoad is an optional interface that allows a job to load additional
+// objects (such as owned ReplicaSets and Pods) during reconciliation.
+type JobWithCustomLoad interface {
+	Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+}
+
 // ElasticWorkloadNameProvider is an optional interface that provides additional
 // information for building workload names for elastic jobs.
 type ElasticWorkloadNameProvider interface {
 	// GetWorkloadNameExtraPart returns additional information used
 	// to build the workload name.
 	GetWorkloadNameExtraPart() string
+}
+
+// ElasticWorkloadSliceNameProvider is an optional interface that provides a
+// deterministic slice chain name (kueue.x-k8s.io/workload-slice-name) for an
+// elastic job's first workload slice instead of defaulting to the first slice's name.
+type ElasticWorkloadSliceNameProvider interface {
+	GetWorkloadSliceName() string
+}
+
+// JobWithDynamicWorkloadSlicePodSets is an optional interface implemented by
+// elastic job integrations whose Workload slices may add new PodSets or drop
+// zero-count PodSets across slice replacements (for example, native elastic
+// Deployments whose PodSets correspond to Pod template scheduling shapes).
+// Integrations that do not implement this interface require identical PodSet
+// keys across all slices in a chain.
+type JobWithDynamicWorkloadSlicePodSets interface {
+	SupportsDynamicWorkloadSlicePodSets() bool
 }
 
 // TopLevelJob is an optional interface used to indicate

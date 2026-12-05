@@ -23,15 +23,22 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/component-base/featuregate"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
+	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
@@ -279,6 +286,44 @@ func TestDefault(t *testing.T) {
 				PodTemplateAnnotation(constants.WaitForPodsReadyAnnotation, validWFPR).
 				Obj(),
 		},
+		"native elastic deployment stamps marker annotation without copying queue or priority to pod template": {
+			deployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				Label(constants.WorkloadPriorityClassLabel, "high").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments:           true,
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
+			want: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("test-queue").
+				Label(constants.WorkloadPriorityClassLabel, "high").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodTemplateAnnotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+				Obj(),
+		},
+		"native elastic deployment queue-name update leaves pod template unchanged": {
+			oldDeployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("old-queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodTemplateAnnotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+				Obj(),
+			deployment: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("new-queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodTemplateAnnotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments:           true,
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
+			want: testingdeployment.MakeDeployment("test-pod", "").
+				Queue("new-queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				PodTemplateAnnotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+				Obj(),
+		},
 	}
 
 	for name, tc := range testCases {
@@ -476,6 +521,16 @@ func TestValidateCreate(t *testing.T) {
 					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
 				},
 			}.ToAggregate(),
+		},
+		"elastic job annotation is allowed on create with ElasticDeployments enabled": {
+			deployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments:           true,
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
 		},
 	}
 
@@ -755,6 +810,44 @@ func TestValidateUpdate(t *testing.T) {
 				},
 			}.ToAggregate(),
 		},
+		"adding elastic job annotation on update is rejected with ElasticDeployments enabled": {
+			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments:           true,
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
+				},
+			}.ToAggregate(),
+		},
+		"removing elastic job annotation on update is rejected with ElasticDeployments enabled": {
+			oldDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+				Obj(),
+			newDeployment: testingdeployment.MakeDeployment("test-deployment", "default").
+				Queue("queue").
+				Obj(),
+			featureGates: map[featuregate.Feature]bool{
+				features.ElasticDeployments:           true,
+				features.ElasticJobsViaWorkloadSlices: true,
+			},
+			wantErr: field.ErrorList{
+				&field.Error{
+					Type:  field.ErrorTypeInvalid,
+					Field: "metadata.annotations[" + workloadslicing.EnabledAnnotationKey + "]",
+				},
+			}.ToAggregate(),
+		},
 	}
 
 	for name, tc := range testCases {
@@ -776,6 +869,257 @@ func TestValidateUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiKueuePausedDefaultAndValidate(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticDeployments:           true,
+		features.ElasticJobsViaWorkloadSlices: true,
+	})
+
+	ctx, log := utiltesting.ContextWithLog(t)
+	cli := utiltesting.NewClientBuilder().Build()
+	cqCache := schdcache.New(cli)
+	queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+	integrationManager := newTestIntegrationManager(t)
+	t.Cleanup(integrationManager.EnableIntegrationsForTest(t, "pod"))
+
+	mkAC := utiltestingapi.MakeAdmissionCheck("mk-ac").
+		ControllerName(kueue.MultiKueueControllerName).
+		Obj()
+	cqCache.AddOrUpdateAdmissionCheck(log, mkAC)
+
+	mkCQ := utiltestingapi.MakeClusterQueue("mk-cq").AdmissionChecks("mk-ac").Obj()
+	if err := cqCache.AddClusterQueue(ctx, mkCQ); err != nil {
+		t.Fatalf("AddClusterQueue(mk-cq) error = %v", err)
+	}
+	mkLQ := utiltestingapi.MakeLocalQueue("mk-lq", "default").ClusterQueue("mk-cq").Obj()
+	if err := cqCache.AddLocalQueue(mkLQ); err != nil {
+		t.Fatalf("AddLocalQueue(mk-lq) error = %v", err)
+	}
+
+	localCQ := utiltestingapi.MakeClusterQueue("local-cq").Obj()
+	if err := cqCache.AddClusterQueue(ctx, localCQ); err != nil {
+		t.Fatalf("AddClusterQueue(local-cq) error = %v", err)
+	}
+	localLQ := utiltestingapi.MakeLocalQueue("local-lq", "default").ClusterQueue("local-cq").Obj()
+	if err := cqCache.AddLocalQueue(localLQ); err != nil {
+		t.Fatalf("AddLocalQueue(local-lq) error = %v", err)
+	}
+
+	wh := &Webhook{
+		integrationManager: integrationManager,
+		client:             cli,
+		queues:             queueManager,
+		cache:              cqCache,
+	}
+
+	makeElasticDep := func(lq string, paused bool) *appsv1.Deployment {
+		d := testingdeployment.MakeDeployment("web", "default").
+			Queue(lq).
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Obj()
+		d.Spec.Paused = paused
+		return d
+	}
+
+	t.Run("Default pauses elastic Deployment created in MultiKueue queue", func(t *testing.T) {
+		dep := makeElasticDep("mk-lq", false)
+		if err := wh.Default(ctx, dep); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if !dep.Spec.Paused {
+			t.Errorf("Default() Spec.Paused = false, want true")
+		}
+		if dep.Spec.Template.Annotations[deploymentconstants.NativeElasticPodAnnotation] != "true" {
+			t.Errorf("expected NativeElasticPodAnnotation on template")
+		}
+	})
+
+	t.Run("Default leaves worker copy unpaused when MultiKueueOriginLabel is set", func(t *testing.T) {
+		dep := makeElasticDep("mk-lq", false)
+		dep.Labels[kueue.MultiKueueOriginLabel] = "manager"
+		if err := wh.Default(ctx, dep); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if dep.Spec.Paused {
+			t.Errorf("Default() paused worker copy with MultiKueueOriginLabel")
+		}
+	})
+
+	t.Run("Default leaves local-queue elastic Deployment unpaused", func(t *testing.T) {
+		dep := makeElasticDep("local-lq", false)
+		if err := wh.Default(ctx, dep); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if dep.Spec.Paused {
+			t.Errorf("Default() paused local-queue Deployment")
+		}
+	})
+
+	t.Run("Default with nil cache leaves elastic Deployment unpaused", func(t *testing.T) {
+		whNilCache := &Webhook{
+			integrationManager: integrationManager,
+			client:             cli,
+			queues:             queueManager,
+		}
+		dep := makeElasticDep("mk-lq", false)
+		if err := whNilCache.Default(ctx, dep); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if dep.Spec.Paused {
+			t.Errorf("Default() with nil cache paused Deployment")
+		}
+	})
+
+	t.Run("Default does not re-pause on update so ValidateUpdate rejects unpausing", func(t *testing.T) {
+		oldDep := makeElasticDep("mk-lq", true)
+		newDep := makeElasticDep("mk-lq", false)
+		updCtx := utiltesting.ContextWithUpdateRequest(ctx, t, oldDep)
+		if err := wh.Default(updCtx, newDep); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if newDep.Spec.Paused {
+			t.Errorf("Default() on update must not overwrite Spec.Paused back to true")
+		}
+	})
+
+	t.Run("ValidateCreate requires paused=true for MultiKueue management copy", func(t *testing.T) {
+		if _, err := wh.ValidateCreate(ctx, makeElasticDep("mk-lq", true)); err != nil {
+			t.Errorf("ValidateCreate(paused=true) unexpected error = %v", err)
+		}
+		if _, err := wh.ValidateCreate(ctx, makeElasticDep("mk-lq", false)); err == nil {
+			t.Errorf("ValidateCreate(paused=false) error = nil, want spec.paused error")
+		}
+		workerDep := makeElasticDep("mk-lq", false)
+		workerDep.Labels[kueue.MultiKueueOriginLabel] = "manager"
+		if _, err := wh.ValidateCreate(ctx, workerDep); err != nil {
+			t.Errorf("ValidateCreate(worker copy paused=false) unexpected error = %v", err)
+		}
+	})
+
+	t.Run("ValidateUpdate rejects unpausing or moving unpaused Deployment into MultiKueue queue", func(t *testing.T) {
+		if _, err := wh.ValidateUpdate(ctx, makeElasticDep("mk-lq", true), makeElasticDep("mk-lq", true)); err != nil {
+			t.Errorf("ValidateUpdate(paused->paused) unexpected error = %v", err)
+		}
+		if _, err := wh.ValidateUpdate(ctx, makeElasticDep("mk-lq", true), makeElasticDep("mk-lq", false)); err == nil {
+			t.Errorf("ValidateUpdate(unpause) error = nil, want spec.paused error")
+		}
+		if _, err := wh.ValidateUpdate(ctx, makeElasticDep("local-lq", false), makeElasticDep("mk-lq", false)); err == nil {
+			t.Errorf("ValidateUpdate(move unpaused into mk-lq, unpaused) error = nil, want error")
+		}
+		if _, err := wh.ValidateUpdate(ctx, makeElasticDep("local-lq", false), makeElasticDep("mk-lq", true)); err == nil {
+			t.Errorf("ValidateUpdate(move unpaused into mk-lq while pausing) error = nil, want queue-name error")
+		}
+		if _, err := wh.ValidateUpdate(ctx, makeElasticDep("local-lq", true), makeElasticDep("mk-lq", true)); err != nil {
+			t.Errorf("ValidateUpdate(move already-paused into mk-lq) unexpected error = %v", err)
+		}
+	})
+
+	t.Run("unmanaged namespace is neither paused nor rejected", func(t *testing.T) {
+		managedNS := &corev1.Namespace{
+			Name:   "managed-ns",
+			Labels: map[string]string{"kueue-managed": "true"},
+		}
+		unmanagedNS := &corev1.Namespace{
+			Name: "unmanaged-ns",
+		}
+		nsCli := utiltesting.NewClientBuilder().WithObjects(managedNS, unmanagedNS).Build()
+		nsCache := schdcache.New(nsCli)
+		nsQueues := qcache.NewManagerForUnitTests(nsCli, nsCache)
+		nsCache.AddOrUpdateAdmissionCheck(log, mkAC)
+		if err := nsCache.AddClusterQueue(ctx, mkCQ); err != nil {
+			t.Fatalf("AddClusterQueue() error = %v", err)
+		}
+		for _, ns := range []string{"managed-ns", "unmanaged-ns"} {
+			if err := nsCache.AddLocalQueue(utiltestingapi.MakeLocalQueue("mk-lq", ns).ClusterQueue("mk-cq").Obj()); err != nil {
+				t.Fatalf("AddLocalQueue(%s) error = %v", ns, err)
+			}
+		}
+
+		nsWh := &Webhook{
+			integrationManager:           integrationManager,
+			client:                       nsCli,
+			queues:                       nsQueues,
+			cache:                        nsCache,
+			managedJobsNamespaceSelector: labels.SelectorFromSet(map[string]string{"kueue-managed": "true"}),
+		}
+
+		unmanagedDep := testingdeployment.MakeDeployment("web", "unmanaged-ns").
+			Queue("mk-lq").
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Obj()
+		if err := nsWh.Default(ctx, unmanagedDep); err != nil {
+			t.Fatalf("Default(unmanaged-ns) error = %v", err)
+		}
+		if unmanagedDep.Spec.Paused {
+			t.Errorf("Default(unmanaged-ns) paused Deployment in unmanaged namespace")
+		}
+		if _, err := nsWh.ValidateCreate(ctx, unmanagedDep); err != nil {
+			t.Errorf("ValidateCreate(unmanaged-ns) unexpected error = %v", err)
+		}
+		if _, err := nsWh.ValidateUpdate(ctx, unmanagedDep, unmanagedDep); err != nil {
+			t.Errorf("ValidateUpdate(unmanaged-ns) unexpected error = %v", err)
+		}
+
+		managedDep := testingdeployment.MakeDeployment("web", "managed-ns").
+			Queue("mk-lq").
+			SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Obj()
+		if _, err := nsWh.ValidateCreate(ctx, managedDep); err == nil {
+			t.Errorf("ValidateCreate(managed-ns, paused=false) error = nil, want spec.paused error")
+		}
+		if err := nsWh.Default(ctx, managedDep); err != nil {
+			t.Fatalf("Default(managed-ns) error = %v", err)
+		}
+		if !managedDep.Spec.Paused {
+			t.Errorf("Default(managed-ns) did not pause Deployment in managed namespace")
+		}
+	})
+
+	t.Run("Deployment with a Kueue-managed ancestor is neither paused nor rejected", func(t *testing.T) {
+		parentJob := &batchv1.Job{
+			Name:      "parent-job",
+			Namespace: "default",
+			UID:       "parent-job-uid",
+			Labels:    map[string]string{constants.QueueLabel: "local-lq"},
+		}
+		ancCli := utiltesting.NewClientBuilder().WithObjects(parentJob).Build()
+		ancIM := newTestIntegrationManager(t)
+		if err := workloadjob.RegisterIntegration(ancIM); err != nil {
+			t.Fatalf("workloadjob.RegisterIntegration() error = %v", err)
+		}
+		t.Cleanup(ancIM.EnableIntegrationsForTest(t, "pod", workloadjob.FrameworkName))
+
+		ancWh := &Webhook{
+			integrationManager: ancIM,
+			client:             ancCli,
+			queues:             queueManager,
+			cache:              cqCache,
+		}
+
+		childDep := makeElasticDep("mk-lq", false)
+		childDep.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: batchv1.SchemeGroupVersion.String(),
+			Kind:       "Job",
+			Name:       parentJob.Name,
+			UID:        parentJob.UID,
+			Controller: new(true),
+		}}
+
+		if err := ancWh.Default(ctx, childDep); err != nil {
+			t.Fatalf("Default(managed ancestor) error = %v", err)
+		}
+		if childDep.Spec.Paused {
+			t.Errorf("Default(managed ancestor) paused Deployment owned by managed ancestor")
+		}
+		if _, err := ancWh.ValidateCreate(ctx, childDep); err != nil {
+			t.Errorf("ValidateCreate(managed ancestor) unexpected error = %v", err)
+		}
+		if _, err := ancWh.ValidateUpdate(ctx, childDep, childDep); err != nil {
+			t.Errorf("ValidateUpdate(managed ancestor) unexpected error = %v", err)
+		}
+	})
 }
 
 func newTestIntegrationManager(t *testing.T) *jobframework.IntegrationManager {

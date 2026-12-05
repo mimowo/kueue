@@ -25,6 +25,7 @@ import (
 
 	gocmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,12 +38,14 @@ import (
 	testingclock "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	configapi "sigs.k8s.io/kueue/apis/config/v1beta2"
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	"sigs.k8s.io/kueue/pkg/constants"
 	coreindexer "sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	"sigs.k8s.io/kueue/pkg/controller/tas/indexer"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/metrics"
@@ -1901,5 +1904,447 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 				t.Errorf("PartiallyPreempted condition = %v, want True (ungater does not flip it)", cond)
 			}
 		})
+	}
+}
+
+func TestUngaterDeploymentFlavorAndRevisionOrdering(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.ElasticDeployments, true)
+	now := time.Now().Truncate(time.Second)
+
+	depGVK := appsv1.SchemeGroupVersion.WithKind("Deployment")
+	const shape = kueue.PodSetReference("ps-abc12345")
+
+	rf := utiltestingapi.MakeResourceFlavor("f1").
+		NodeLabel("pool", "f1").
+		Toleration(corev1.Toleration{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "gpu", Effect: corev1.TaintEffectNoSchedule}).
+		Obj()
+
+	podSet500 := *utiltestingapi.MakePodSet(shape, 1).Request(corev1.ResourceCPU, "500m").Obj()
+	tpl500v1 := *podSet500.Template.DeepCopy()
+	tpl500v1.Spec.Containers[0].Image = "app:v1"
+	tpl500v2 := *podSet500.Template.DeepCopy()
+	tpl500v2.Spec.Containers[0].Image = "app:v2"
+	tpl600 := *utiltestingapi.MakePodSet("ps-other", 1).Request(corev1.ResourceCPU, "600m").Obj().Template.DeepCopy()
+
+	rsOld := &appsv1.ReplicaSet{
+		Name:        "web-old",
+		Namespace:   "ns",
+		Annotations: map[string]string{"deployment.kubernetes.io/revision": "1"},
+		Spec:        appsv1.ReplicaSetSpec{Template: tpl500v1},
+	}
+	rsNew := &appsv1.ReplicaSet{
+		Name:        "web-new",
+		Namespace:   "ns",
+		Annotations: map[string]string{"deployment.kubernetes.io/revision": "2"},
+		Spec:        appsv1.ReplicaSetSpec{Template: tpl500v2},
+	}
+	rsUnadmittedShape := &appsv1.ReplicaSet{
+		Name:        "web-600m",
+		Namespace:   "ns",
+		Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
+		Spec:        appsv1.ReplicaSetSpec{Template: tpl600},
+	}
+
+	makeGatedPod := func(name, rsName string, created time.Time) *corev1.Pod {
+		// Deliberately omit constants.PodSetLabel: ElasticJobUngater resolves
+		// it from the owning ReplicaSet template and stamps it on ungate.
+		p := testingpod.MakePod(name, "ns").
+			Annotation(kueue.WorkloadSliceNameAnnotation, "wl-dep").
+			Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+			Obj()
+		p.CreationTimestamp = metav1.NewTime(created)
+		p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.ElasticJobSchedulingGate}}
+		isController := true
+		p.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "ReplicaSet",
+			Name:       rsName,
+			Controller: &isController,
+		}}
+		return p
+	}
+
+	// Give the older ReplicaSet's Pod a newer CreationTimestamp to verify RS revision takes precedence.
+	podOld := makeGatedPod("pod-old", rsOld.Name, now)
+	podNew := makeGatedPod("pod-new", rsNew.Name, now.Add(-time.Minute))
+	podUnadmittedShape := makeGatedPod("pod-600m", rsUnadmittedShape.Name, now)
+
+	wl := utiltestingapi.MakeWorkload("wl-dep", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-dep").
+		ControllerReference(depGVK, "web", "dep-uid").
+		PodSets(podSet500).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(shape).
+					Assignment(corev1.ResourceCPU, "f1", "500m").
+					Count(1).
+					Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kClient := utiltesting.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+		WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+		WithObjects(rf, rsOld, rsNew, rsUnadmittedShape, podOld, podNew, podUnadmittedShape, wl).
+		Build()
+
+	ungater := &elasticJobUngater{
+		client:            kClient,
+		clock:             testingclock.NewFakeClock(now),
+		expectationsStore: expectations.NewStore(ControllerName),
+	}
+
+	if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: "wl-dep"}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	var gotNew, gotOld, gotUnadmitted corev1.Pod
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: podNew.Name}, &gotNew); err != nil {
+		t.Fatalf("Get(pod-new) error = %v", err)
+	}
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: podOld.Name}, &gotOld); err != nil {
+		t.Fatalf("Get(pod-old) error = %v", err)
+	}
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: podUnadmittedShape.Name}, &gotUnadmitted); err != nil {
+		t.Fatalf("Get(pod-600m) error = %v", err)
+	}
+
+	if len(gotNew.Spec.SchedulingGates) != 0 {
+		t.Errorf("pod-new should be ungated, got gates %v", gotNew.Spec.SchedulingGates)
+	}
+	if got := gotNew.Labels[constants.PodSetLabel]; got != string(shape) {
+		t.Errorf("pod-new PodSetLabel = %q, want %q", got, shape)
+	}
+	if gotNew.Spec.NodeSelector["pool"] != "f1" {
+		t.Errorf("pod-new NodeSelector = %v, want pool=f1", gotNew.Spec.NodeSelector)
+	}
+	if len(gotNew.Spec.Tolerations) != 1 || gotNew.Spec.Tolerations[0].Key != "dedicated" {
+		t.Errorf("pod-new Tolerations = %v, want dedicated=gpu toleration", gotNew.Spec.Tolerations)
+	}
+	if len(gotOld.Spec.SchedulingGates) != 1 {
+		t.Errorf("pod-old should remain gated, got gates %v", gotOld.Spec.SchedulingGates)
+	}
+	if len(gotUnadmitted.Spec.SchedulingGates) != 1 {
+		t.Errorf("pod-600m (unadmitted shape) should remain gated, got gates %v", gotUnadmitted.Spec.SchedulingGates)
+	}
+}
+
+func TestUngaterDeploymentThreeWayRolloverAndReplacedUpdatePredicate(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.ElasticDeployments, true)
+	now := time.Now().Truncate(time.Second)
+
+	depGVK := appsv1.SchemeGroupVersion.WithKind("Deployment")
+	const shape = kueue.DefaultPodSetName
+
+	rf := utiltestingapi.MakeResourceFlavor("f1").NodeLabel("pool", "f1").Obj()
+	podSet500 := *utiltestingapi.MakePodSet(shape, 1).Request(corev1.ResourceCPU, "500m").Obj()
+
+	// RS1 is oldest by CreationTimestamp, RS2 is rev 2, RS3 is rev 3 (newest).
+	rs1 := &appsv1.ReplicaSet{
+		Name:              "web-rs1",
+		Namespace:         "ns",
+		CreationTimestamp: metav1.NewTime(now.Add(-2 * time.Minute)),
+		Annotations:       map[string]string{"deployment.kubernetes.io/revision": "1"},
+		Spec:              appsv1.ReplicaSetSpec{Template: *podSet500.Template.DeepCopy()},
+	}
+	rs2 := &appsv1.ReplicaSet{
+		Name:              "web-rs2",
+		Namespace:         "ns",
+		CreationTimestamp: metav1.NewTime(now.Add(-time.Minute)),
+		Annotations:       map[string]string{"deployment.kubernetes.io/revision": "2"},
+		Spec:              appsv1.ReplicaSetSpec{Template: *podSet500.Template.DeepCopy()},
+	}
+	rs3 := &appsv1.ReplicaSet{
+		Name:              "web-rs3",
+		Namespace:         "ns",
+		CreationTimestamp: metav1.NewTime(now),
+		Annotations:       map[string]string{"deployment.kubernetes.io/revision": "3"},
+		Spec:              appsv1.ReplicaSetSpec{Template: *podSet500.Template.DeepCopy()},
+	}
+
+	makeGatedPod := func(name, rsName string) *corev1.Pod {
+		p := testingpod.MakePod(name, "ns").
+			Annotation(kueue.WorkloadSliceNameAnnotation, "wl-dep").
+			Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+			Obj()
+		p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: kueue.ElasticJobSchedulingGate}}
+		isController := true
+		p.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "ReplicaSet",
+			Name:       rsName,
+			Controller: &isController,
+		}}
+		return p
+	}
+
+	pod1 := makeGatedPod("a-pod-rs1", rs1.Name)
+	pod2 := makeGatedPod("b-pod-rs2", rs2.Name)
+	pod3 := makeGatedPod("z-pod-rs3", rs3.Name)
+
+	// Same-second replacement slice wl-2 has lower UID than wl-1: ungater must still pick wl-2 (count 2).
+	wl1 := utiltestingapi.MakeWorkload("wl-1", "ns").
+		UID("z-uid").
+		Creation(now).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-dep").
+		ControllerReference(depGVK, "web", "dep-uid").
+		PodSets(podSet500).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(shape).Assignment(corev1.ResourceCPU, "f1", "500m").Count(1).Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+	podSet500x2 := *podSet500.DeepCopy()
+	podSet500x2.Count = 2
+	wl2 := utiltestingapi.MakeWorkload("wl-2", "ns").
+		UID("a-uid").
+		Creation(now).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-dep").
+		Annotation(workloadslicing.WorkloadSliceReplacementFor, "ns/wl-1").
+		ControllerReference(depGVK, "web", "dep-uid").
+		PodSets(podSet500x2).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(shape).Assignment(corev1.ResourceCPU, "f1", "1").Count(2).Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kClient := utiltesting.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+		WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+		WithObjects(rf, rs1, rs2, rs3, pod1, pod2, pod3, wl1, wl2).
+		Build()
+
+	ungater := &elasticJobUngater{
+		client:            kClient,
+		clock:             testingclock.NewFakeClock(now),
+		expectationsStore: expectations.NewStore(ControllerName),
+	}
+
+	// Verify Update predicate triggers when an admitted slice finishes with WorkloadSliceReplaced.
+	wl1Replaced := wl1.DeepCopy()
+	apimeta.SetStatusCondition(&wl1Replaced.Status.Conditions, metav1.Condition{
+		Type:   kueue.WorkloadFinished,
+		Status: metav1.ConditionTrue,
+		Reason: kueue.WorkloadSliceReplaced,
+	})
+	if !ungater.Update(event.TypedUpdateEvent[*kueue.Workload]{ObjectOld: wl1, ObjectNew: wl1Replaced}) {
+		t.Errorf("Update predicate returned false for WorkloadSliceReplaced transition, want true")
+	}
+
+	if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: "wl-2"}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	// Room is 2 (from wl-2): RS3 (rev 3) and RS2 (rev 2) must be ungated and stamped with PodSetLabel; RS1 (rev 1) stays gated.
+	for _, tc := range []struct {
+		name      string
+		wantGated bool
+	}{
+		{name: pod3.Name, wantGated: false},
+		{name: pod2.Name, wantGated: false},
+		{name: pod1.Name, wantGated: true},
+	} {
+		var got corev1.Pod
+		if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: tc.name}, &got); err != nil {
+			t.Fatalf("Get(%s) error = %v", tc.name, err)
+		}
+		gotGated := len(got.Spec.SchedulingGates) > 0
+		if gotGated != tc.wantGated {
+			t.Errorf("pod %s gated = %v, want %v", tc.name, gotGated, tc.wantGated)
+		}
+		if !tc.wantGated && got.Labels[constants.PodSetLabel] != string(shape) {
+			t.Errorf("ungated pod %s PodSetLabel = %q, want %q", tc.name, got.Labels[constants.PodSetLabel], shape)
+		}
+	}
+}
+
+func TestUngaterMultiKueueWorkerFlavor(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.ElasticDeployments, true)
+	features.SetFeatureGateDuringTest(t, features.MultiKueue, true)
+	now := time.Now().Truncate(time.Second)
+
+	const shape = kueue.DefaultPodSetName
+	podSet500 := *utiltestingapi.MakePodSet(shape, 1).Request(corev1.ResourceCPU, "500m").Obj()
+
+	t.Run("worker ReplicaSet pod resolves PodSet, stamps PodSetLabel, and receives ResourceFlavor before workload has ControllerRef", func(t *testing.T) {
+		rf := utiltestingapi.MakeResourceFlavor("worker-f1").
+			NodeLabel("worker-pool", "w1").
+			Toleration(corev1.Toleration{Key: "worker-taint", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}).
+			Obj()
+		rs := &appsv1.ReplicaSet{
+			Name: "web-rs", Namespace: "ns",
+			Spec: appsv1.ReplicaSetSpec{Template: *podSet500.Template.DeepCopy()},
+		}
+		// Synced MultiKueue Workload on worker before EnsurePrebuiltWorkloadOwnership adds ControllerRef.
+		wl := utiltestingapi.MakeWorkload("wl-worker", "ns").
+			Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+			Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+			PodSets(podSet500).
+			ReserveQuotaAt(
+				utiltestingapi.MakeAdmission("cq").
+					PodSets(utiltestingapi.MakePodSetAssignment(shape).
+						Assignment(corev1.ResourceCPU, "worker-f1", "500m").
+						Count(1).
+						Obj()).
+					Obj(), now,
+			).
+			AdmittedAt(true, now).
+			Obj()
+		// Gated worker Pod carries no PodSetLabel (PodWebhook omits it); ungater resolves from RS template.
+		pod := testingpod.MakePod("worker-pod", "ns").
+			Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+			Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+			Gate(kueue.ElasticJobSchedulingGate).
+			Obj()
+		isController := true
+		pod.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "ReplicaSet",
+			Name:       rs.Name,
+			Controller: &isController,
+		}}
+
+		ctx, _ := utiltesting.ContextWithLog(t)
+		kClient := utiltesting.NewClientBuilder().
+			WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+			WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+			WithObjects(rf, rs, wl, pod).
+			Build()
+		ungater := &elasticJobUngater{
+			client:            kClient,
+			clock:             testingclock.NewFakeClock(now),
+			expectationsStore: expectations.NewStore(ControllerName),
+		}
+		if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: "wl-worker"}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		var got corev1.Pod
+		if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: pod.Name}, &got); err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if len(got.Spec.SchedulingGates) != 0 {
+			t.Errorf("worker pod should be ungated, got gates %v", got.Spec.SchedulingGates)
+		}
+		if got.Labels[constants.PodSetLabel] != string(shape) {
+			t.Errorf("worker pod PodSetLabel = %q, want %q", got.Labels[constants.PodSetLabel], shape)
+		}
+		if got.Spec.NodeSelector["worker-pool"] != "w1" {
+			t.Errorf("worker pod NodeSelector = %v, want worker-pool=w1", got.Spec.NodeSelector)
+		}
+		if len(got.Spec.Tolerations) != 1 || got.Spec.Tolerations[0].Key != "worker-taint" {
+			t.Errorf("worker pod Tolerations = %v, want worker-taint toleration", got.Spec.Tolerations)
+		}
+	})
+}
+
+func TestUngaterDeploymentMissingOrAbsentReplicaSet(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	features.SetFeatureGateDuringTest(t, features.ElasticDeployments, true)
+	now := time.Now().Truncate(time.Second)
+
+	const shape = kueue.DefaultPodSetName
+	podSet500 := *utiltestingapi.MakePodSet(shape, 2).Request(corev1.ResourceCPU, "500m").Obj()
+
+	rsHealthy := &appsv1.ReplicaSet{
+		Name: "web-rs-live", Namespace: "ns",
+		Spec: appsv1.ReplicaSetSpec{Template: *podSet500.Template.DeepCopy()},
+	}
+	wl := utiltestingapi.MakeWorkload("wl-active", "ns").
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+		PodSets(podSet500).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(shape).
+					Assignment(corev1.ResourceCPU, "default", "500m").
+					Count(2).
+					Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	podMissingRS := testingpod.MakePod("pod-missing-rs", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Gate(kueue.ElasticJobSchedulingGate).
+		Obj()
+	podMissingRS.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       "web-rs-deleted",
+		Controller: new(true),
+	}}
+
+	podNoRS := testingpod.MakePod("pod-no-rs", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Request(corev1.ResourceCPU, "500m").
+		Gate(kueue.ElasticJobSchedulingGate).
+		Obj()
+
+	podHealthy := testingpod.MakePod("pod-healthy", "ns").
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl-slice").
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Gate(kueue.ElasticJobSchedulingGate).
+		Obj()
+	podHealthy.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       rsHealthy.Name,
+		Controller: new(true),
+	}}
+
+	rf := utiltestingapi.MakeResourceFlavor("default").Obj()
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kClient := utiltesting.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+		WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+		WithObjects(rf, rsHealthy, wl, podMissingRS, podNoRS, podHealthy).
+		Build()
+	ungater := &elasticJobUngater{
+		client:            kClient,
+		clock:             testingclock.NewFakeClock(now),
+		expectationsStore: expectations.NewStore(ControllerName),
+	}
+
+	if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: wl.Name}); err != nil {
+		t.Fatalf("Reconcile() error = %v, want nil despite missing ReplicaSet", err)
+	}
+
+	for _, name := range []string{podMissingRS.Name, podNoRS.Name} {
+		var got corev1.Pod
+		if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: name}, &got); err != nil {
+			t.Fatalf("Get(%s) error = %v", name, err)
+		}
+		if len(got.Spec.SchedulingGates) != 1 || got.Spec.SchedulingGates[0].Name != kueue.ElasticJobSchedulingGate {
+			t.Errorf("pod %s should remain gated, got gates %v", name, got.Spec.SchedulingGates)
+		}
+	}
+
+	var gotHealthy corev1.Pod
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: podHealthy.Name}, &gotHealthy); err != nil {
+		t.Fatalf("Get(%s) error = %v", podHealthy.Name, err)
+	}
+	if len(gotHealthy.Spec.SchedulingGates) != 0 {
+		t.Errorf("healthy pod should be ungated, got gates %v", gotHealthy.Spec.SchedulingGates)
+	}
+	if gotHealthy.Labels[constants.PodSetLabel] != string(shape) {
+		t.Errorf("healthy pod PodSetLabel = %q, want %q", gotHealthy.Labels[constants.PodSetLabel], shape)
 	}
 }

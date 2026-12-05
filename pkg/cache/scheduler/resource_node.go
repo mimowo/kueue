@@ -153,8 +153,14 @@ func potentialAvailable(node hierarchicalResourceNode, fr resources.FlavorResour
 }
 
 // addUsage adds usage to the current node, and bubbles up usage to
-// its Cohort when usage exceeds localQuota.
+// its Cohort when usage exceeds localQuota. A negative delta delegates to
+// removeUsage so shrinking a PodSet on one flavor while growing on another
+// updates parent cohorts symmetrically.
 func addUsage(node hierarchicalResourceNode, fr resources.FlavorResource, val resources.Amount) {
+	if val.Sign() < 0 {
+		removeUsage(node, fr, resources.NewAmount(0).Sub(val))
+		return
+	}
 	r := node.getResourceNode()
 	localAvailable := LocalAvailable(node, fr)
 	r.Usage[fr] = r.Usage[fr].Add(val)
@@ -167,6 +173,10 @@ func addUsage(node hierarchicalResourceNode, fr resources.FlavorResource, val re
 // removeUsage removes usage from the current node, and removes usage
 // past localQuota that it was storing in its Cohort.
 func removeUsage(node hierarchicalResourceNode, fr resources.FlavorResource, val resources.Amount) {
+	if val.Sign() < 0 {
+		addUsage(node, fr, resources.NewAmount(0).Sub(val))
+		return
+	}
 	r := node.getResourceNode()
 	usageStoredInParent := r.Usage[fr].Sub(r.localQuota(fr))
 	r.Usage[fr] = r.Usage[fr].Sub(val)

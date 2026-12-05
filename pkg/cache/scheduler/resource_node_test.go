@@ -225,3 +225,47 @@ func TestCohortEffectiveQuotasPastInt64(t *testing.T) {
 		t.Errorf("after clearing the effective quota = %s, want 10000", q.Nominal)
 	}
 }
+
+func TestAddAndRemoveUsageNegativeDeltaInCohort(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	cache := New(utiltesting.NewFakeClient())
+
+	cq := utiltestingapi.MakeClusterQueue("cq1").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("f1").
+				ResourceQuotaWrapper(corev1.ResourceCPU).NominalQuota("2").LendingLimit("1").Append().
+				Obj(),
+		).Cohort("cohort").
+		Obj()
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("AddClusterQueue() error = %v", err)
+	}
+
+	cqNode := cache.hm.ClusterQueue("cq1")
+	cohortNode := cache.hm.Cohort("cohort")
+	fr := resources.FlavorResource{Flavor: "f1", Resource: corev1.ResourceCPU}
+
+	// Start with 1500m used (1000m localQuota, 500m bubbled up to cohort).
+	addUsage(cqNode, fr, resources.NewAmount(1500))
+	if got := cohortNode.resourceNode.Usage[fr]; !got.Equal(resources.NewAmount(500)) {
+		t.Fatalf("cohort usage after initial add = %v, want 500", got)
+	}
+
+	// Apply a negative delta (-500m) via addUsage, then revert it via removeUsage.
+	delta := resources.NewAmount(-500)
+	addUsage(cqNode, fr, delta)
+	if got := cqNode.resourceNode.Usage[fr]; !got.Equal(resources.NewAmount(1000)) {
+		t.Errorf("cq usage after negative addUsage = %v, want 1000", got)
+	}
+	if got := cohortNode.resourceNode.Usage[fr]; !got.Equal(resources.NewAmount(0)) {
+		t.Errorf("cohort usage after negative addUsage = %v, want 0", got)
+	}
+
+	removeUsage(cqNode, fr, delta)
+	if got := cqNode.resourceNode.Usage[fr]; !got.Equal(resources.NewAmount(1500)) {
+		t.Errorf("cq usage after negative removeUsage = %v, want 1500", got)
+	}
+	if got := cohortNode.resourceNode.Usage[fr]; !got.Equal(resources.NewAmount(500)) {
+		t.Errorf("cohort usage after negative removeUsage = %v, want 500", got)
+	}
+}

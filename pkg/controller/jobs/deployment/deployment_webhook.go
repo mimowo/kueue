@@ -28,14 +28,18 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
+	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
 	"sigs.k8s.io/kueue/pkg/constants"
 	controllerconstants "sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	podconstants "sigs.k8s.io/kueue/pkg/controller/jobs/pod/constants"
 	"sigs.k8s.io/kueue/pkg/features"
 	"sigs.k8s.io/kueue/pkg/util/waitforpodsready"
 	"sigs.k8s.io/kueue/pkg/util/webhook"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 type Webhook struct {
@@ -44,6 +48,7 @@ type Webhook struct {
 	manageJobsWithoutQueueName   bool
 	managedJobsNamespaceSelector labels.Selector
 	queues                       *qcache.Manager
+	cache                        *schdcache.Cache
 	maxTimeoutOnWorkload         *metav1.Duration
 }
 
@@ -55,6 +60,7 @@ func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
 		manageJobsWithoutQueueName:   options.ManageJobsWithoutQueueName,
 		managedJobsNamespaceSelector: options.ManagedJobsNamespaceSelector,
 		queues:                       options.Queues,
+		cache:                        options.Cache,
 		maxTimeoutOnWorkload:         options.MaxTimeoutOnWorkload,
 	}
 	obj := &appsv1.Deployment{}
@@ -71,6 +77,38 @@ func SetupWebhook(mgr ctrl.Manager, opts ...jobframework.Option) error {
 // +kubebuilder:webhook:path=/mutate-apps-v1-deployment,mutating=true,failurePolicy=fail,sideEffects=None,groups="apps",resources=deployments,verbs=create;update,versions=v1,name=mdeployment.kb.io,admissionReviewVersions=v1
 
 var _ admission.Defaulter[*appsv1.Deployment] = &Webhook{}
+
+// isMultiKueueManagementElastic reports whether obj is a management-cluster
+// elastic Deployment managed directly by Kueue in a MultiKueue queue.
+func (wh *Webhook) isMultiKueueManagementElastic(ctx context.Context, obj *appsv1.Deployment) (bool, error) {
+	if !features.Enabled(features.ElasticDeployments) || !workloadslicing.Enabled(obj) {
+		return false, nil
+	}
+	if obj.Labels[kueue.MultiKueueOriginLabel] != "" {
+		return false, nil
+	}
+	if !jobframework.QueueUsesMultiKueue(wh.cache, obj.Namespace, jobframework.QueueNameForObject(obj)) {
+		return false, nil
+	}
+	managedNS, err := jobframework.NamespaceMatchesSelector(ctx, wh.client, obj.Namespace, wh.managedJobsNamespaceSelector)
+	if err != nil || !managedNS {
+		return false, err
+	}
+	if wh.integrationManager != nil {
+		managedSelf, err := wh.integrationManager.WorkloadShouldBeSuspended(
+			ctx,
+			obj,
+			wh.client,
+			wh.manageJobsWithoutQueueName,
+			wh.managedJobsNamespaceSelector,
+			jobframework.WithDeletingObjectTolerance(true),
+		)
+		if err != nil || !managedSelf {
+			return false, err
+		}
+	}
+	return true, nil
+}
 
 func (wh *Webhook) Default(ctx context.Context, obj *appsv1.Deployment) error {
 	deployment := fromObject(obj)
@@ -109,6 +147,26 @@ func (wh *Webhook) Default(ctx context.Context, obj *appsv1.Deployment) error {
 		return err
 	}
 	if suspend {
+		if features.Enabled(features.ElasticDeployments) && workloadslicing.Enabled(deployment.Object()) {
+			// In native elastic Deployment mode, do not copy queue-name or priority
+			// into the Pod template so queue/priority updates do not trigger Pod
+			// rollouts. Instead stamp an immutable marker annotation so the Pod
+			// webhook fails closed if its cached ancestor lookup misses the Deployment.
+			if deployment.Spec.Template.Annotations == nil {
+				deployment.Spec.Template.Annotations = make(map[string]string, 1)
+			}
+			deployment.Spec.Template.Annotations[deploymentconstants.NativeElasticPodAnnotation] = "true"
+			if oldDeploymentObj == nil {
+				isMK, err := wh.isMultiKueueManagementElastic(ctx, obj)
+				if err != nil {
+					return err
+				}
+				if isMK {
+					obj.Spec.Paused = true
+				}
+			}
+			return nil
+		}
 		if deployment.Spec.Template.Annotations == nil {
 			deployment.Spec.Template.Annotations = make(map[string]string, 1)
 		}
@@ -147,6 +205,13 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, obj *appsv1.Deployment) (
 
 	allErrs := jobframework.ValidateQueueName(deployment.Object())
 	allErrs = append(allErrs, jobframework.ValidateElasticJobAnnotation(deployment.Object(), deployment.GVK())...)
+	isMK, err := wh.isMultiKueueManagementElastic(ctx, obj)
+	if err != nil {
+		return nil, err
+	}
+	if isMK && !obj.Spec.Paused {
+		allErrs = append(allErrs, field.Invalid(pausedPath, obj.Spec.Paused, "must be true for an elastic Deployment targeting a MultiKueue queue"))
+	}
 
 	if features.Enabled(features.AdmissionGatedBy) {
 		allErrs = append(allErrs, webhook.ValidateAdmissionGatedByAnnotationOnCreate(deployment.Object())...)
@@ -160,6 +225,7 @@ func (wh *Webhook) ValidateCreate(ctx context.Context, obj *appsv1.Deployment) (
 var (
 	labelsPath         = field.NewPath("metadata", "labels")
 	queueNameLabelPath = labelsPath.Key(controllerconstants.QueueLabel)
+	pausedPath         = field.NewPath("spec", "paused")
 )
 
 func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *appsv1.Deployment) (warnings admission.Warnings, err error) {
@@ -173,15 +239,36 @@ func (wh *Webhook) ValidateUpdate(ctx context.Context, oldObj, newObj *appsv1.De
 	newQueueName := jobframework.QueueNameForObject(newDeployment.Object())
 
 	allErrs := jobframework.ValidateQueueName(newDeployment.Object())
-	allErrs = append(allErrs, jobframework.ValidateElasticJobAnnotation(newDeployment.Object(), newDeployment.GVK())...)
+	elasticErrs := jobframework.ValidateElasticJobAnnotation(newDeployment.Object(), newDeployment.GVK())
+	allErrs = append(allErrs, elasticErrs...)
+	if len(elasticErrs) == 0 {
+		allErrs = append(allErrs, jobframework.ValidateUpdateForEnabledWorkloadSlice(oldDeployment.Object(), newDeployment.Object())...)
+	}
+	newIsMK, err := wh.isMultiKueueManagementElastic(ctx, newObj)
+	if err != nil {
+		return warnings, err
+	}
+	if newIsMK {
+		if !newObj.Spec.Paused {
+			allErrs = append(allErrs, field.Invalid(pausedPath, newObj.Spec.Paused, "must be true for an elastic Deployment targeting a MultiKueue queue"))
+		}
+		oldIsMK, err := wh.isMultiKueueManagementElastic(ctx, oldObj)
+		if err != nil {
+			return warnings, err
+		}
+		if !oldIsMK && !oldObj.Spec.Paused {
+			allErrs = append(allErrs, field.Invalid(queueNameLabelPath, newQueueName, "cannot move an unpaused Deployment into a MultiKueue queue; recreate it paused"))
+		}
+	}
 
 	// Removing the queue-name is forbidden.
 	if newQueueName == "" {
 		allErrs = append(allErrs, apivalidation.ValidateImmutableField(newQueueName, oldQueueName, queueNameLabelPath)...)
 	}
-	// A Deployment has no Deployment-level Workload: every Pod gets its own Workload from the
-	// labels of the Pod template. Adding the priority class to a running Deployment therefore
-	// only affects the new Pods that the rolling update creates, so only its removal is rejected.
+	// Adding a priority class to a running Deployment is allowed (in per-Pod mode
+	// it applies to Pods created by the rolling update; in native elastic mode it
+	// updates the Workload slice chain); only removing an existing priority class
+	// is rejected.
 	allErrs = append(allErrs, jobframework.ValidateWorkloadPriorityClassNameNotRemoved(
 		oldDeployment.Object(),
 		newDeployment.Object(),

@@ -59,6 +59,7 @@ import (
 	"sigs.k8s.io/kueue/pkg/util/roletracker"
 	utilslices "sigs.k8s.io/kueue/pkg/util/slices"
 	utiltasranks "sigs.k8s.io/kueue/pkg/util/tas/ranks"
+	utiltolerations "sigs.k8s.io/kueue/pkg/util/tolerations"
 	"sigs.k8s.io/kueue/pkg/workload"
 	"sigs.k8s.io/kueue/pkg/workload/patching"
 	"sigs.k8s.io/kueue/pkg/workloadslicing"
@@ -80,7 +81,9 @@ var _ reconcile.Reconciler = (*elasticJobUngater)(nil)
 var _ predicate.TypedPredicate[*kueue.Workload] = (*elasticJobUngater)(nil)
 
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=workloads,verbs=get;list;watch
+// +kubebuilder:rbac:groups=kueue.x-k8s.io,resources=resourceflavors,verbs=get;list;watch
 
 func SetupWithManager(mgr ctrl.Manager, cfg *configapi.Configuration, roleTracker *roletracker.RoleTracker, customLabels *metrics.CustomLabels) (string, error) {
 	r := &elasticJobUngater{
@@ -143,7 +146,7 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		return reconcile.Result{}, errPendingUngateOps
 	}
 
-	pods, ungatedPerPodSet, err := r.podsToUngate(ctx, active)
+	targets, ungatedPerPodSet, err := r.podsToUngate(ctx, active)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
@@ -158,28 +161,24 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		}
 	}
 
-	if len(pods) == 0 {
+	if len(targets) == 0 {
 		return reconcile.Result{}, nil
 	}
 
-	log.V(4).Info("Identified elastic pods to ungate", "count", len(pods))
-	uids := make([]types.UID, len(pods))
-	for i := range pods {
-		uids[i] = pods[i].UID
+	log.V(4).Info("Identified elastic pods to ungate", "count", len(targets))
+	uids := make([]types.UID, len(targets))
+	for i := range targets {
+		uids[i] = targets[i].pod.UID
 	}
 	r.expectationsStore.ExpectUIDs(log, sliceKey, uids)
 
-	errs := make([]error, len(pods))
-	_ = parallelize.Until(ctx, len(pods), func(i int) error {
-		pod := pods[i]
+	errs := make([]error, len(targets))
+	_ = parallelize.Until(ctx, len(targets), func(i int) error {
+		target := targets[i]
+		pod := target.pod
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
-			podSetName := utilpod.PodSetName(pod)
-			update, err := admissionUpdateForPodSet(active, podSetName)
-			if err != nil {
-				return false, err
-			}
-			changed, err := refreshPodAdmission(pod, update)
+			changed, err := refreshPodAdmission(pod, target.update)
 			if err != nil {
 				return false, err
 			}
@@ -203,13 +202,21 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	return reconcile.Result{}, errors.Join(errs...)
 }
 
+type podToUngate struct {
+	pod    *corev1.Pod
+	update podAdmissionUpdate
+}
+
 type podAdmissionUpdate struct {
+	labels       map[string]string
 	annotations  map[string]string
 	nodeSelector map[string]string
+	tolerations  []corev1.Toleration
 }
 
 func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReference) (podAdmissionUpdate, error) {
 	update := podAdmissionUpdate{
+		labels:       make(map[string]string),
 		annotations:  make(map[string]string),
 		nodeSelector: make(map[string]string),
 	}
@@ -239,6 +246,7 @@ func admissionUpdateForPodSet(wl *kueue.Workload, podSetName kueue.PodSetReferen
 				}
 				update.nodeSelector[key] = value
 			}
+			update.tolerations = utiltolerations.Merge(update.tolerations, psUpdate.Tolerations)
 		}
 	}
 	return update, nil
@@ -268,11 +276,19 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
 	if !podAdmissionCompatible(pod, update) {
 		return false, fmt.Errorf("pod %s/%s has immutable admission metadata from a different ProvisioningRequest", pod.Namespace, pod.Name)
 	}
-	changed := !utilmaps.Contains(pod.Annotations, update.annotations) ||
-		!utilmaps.Contains(pod.Spec.NodeSelector, update.nodeSelector)
+	mergedTolerations := utiltolerations.Merge(pod.Spec.Tolerations, update.tolerations)
+	tolerationsChanged := len(mergedTolerations) != len(pod.Spec.Tolerations)
+	changed := !utilmaps.Contains(pod.Labels, update.labels) ||
+		!utilmaps.Contains(pod.Annotations, update.annotations) ||
+		!utilmaps.Contains(pod.Spec.NodeSelector, update.nodeSelector) ||
+		tolerationsChanged
 	if changed {
+		utilmaps.Copy(&pod.Labels, update.labels)
 		utilmaps.Copy(&pod.Annotations, update.annotations)
 		utilmaps.Copy(&pod.Spec.NodeSelector, update.nodeSelector)
+		if tolerationsChanged {
+			pod.Spec.Tolerations = mergedTolerations
+		}
 	}
 	return changed, nil
 }
@@ -280,13 +296,14 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
 // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
 // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
 // releaseReclaimedQuota, so a reconcile lists the Pods only once.
-func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[kueue.PodSetReference]int32, error) {
+func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]podToUngate, map[kueue.PodSetReference]int32, error) {
 	log := ctrl.LoggerFrom(ctx)
 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing pods for workload slice: %w", err)
 	}
 
+	depResolver := newDeploymentPodResolver(r.client)
 	gatedPerPodSet := make(map[kueue.PodSetReference][]*corev1.Pod)
 	ungatedPerPodSet := make(map[kueue.PodSetReference]int32)
 	admissionUpdates := make(map[kueue.PodSetReference]podAdmissionUpdate)
@@ -294,14 +311,34 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 		if utilpod.IsTerminated(p) {
 			continue
 		}
-		ps := utilpod.PodSetName(p)
 		if utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) {
+			if !p.DeletionTimestamp.IsZero() {
+				continue
+			}
+			isDepPod := isNativeDeploymentPod(p)
+			var ps kueue.PodSetReference
+			if isDepPod {
+				var matched bool
+				ps, matched, err = depResolver.resolvePodSet(ctx, wl, p)
+				if err != nil {
+					return nil, nil, err
+				}
+				if !matched {
+					continue
+				}
+			} else {
+				ps = utilpod.PodSetName(p)
+			}
 			update, found := admissionUpdates[ps]
 			if !found {
-				var err error
 				update, err = admissionUpdateForPodSet(wl, ps)
 				if err != nil {
 					return nil, nil, err
+				}
+				if isDepPod {
+					if err := depResolver.applyFlavorAdmission(ctx, wl, ps, &update); err != nil {
+						return nil, nil, err
+					}
 				}
 				admissionUpdates[ps] = update
 			}
@@ -312,13 +349,14 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 			}
 			gatedPerPodSet[ps] = append(gatedPerPodSet[ps], p)
 		} else {
-			// Already-ungated pods consume quota too.
+			// Already-ungated pods consume quota too and already carry PodSetLabel.
+			ps := utilpod.PodSetName(p)
 			ungatedPerPodSet[ps]++
 		}
 	}
 
 	granted := workload.ExtractGrantedPodSetCounts(wl)
-	var gated []*corev1.Pod
+	var gated []podToUngate
 	for ps, candidates := range gatedPerPodSet {
 		// While a partial-preemption request is in flight, cap ungating at the target so Pods
 		// recreated above it stay gated.
@@ -331,7 +369,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 		room := ungateCap - ungatedPerPodSet[ps]
 		var toUngate []*corev1.Pod
 		if room > 0 {
-			toUngate = sortCandidates(log, candidates, wl, ps)
+			toUngate = sortCandidates(ctx, log, candidates, wl, ps, depResolver)
 			if int32(len(candidates)) > room {
 				toUngate = toUngate[:room]
 			}
@@ -344,7 +382,10 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 			"gatedCount", len(candidates),
 			"ungatingCount", len(toUngate),
 		)
-		gated = append(gated, toUngate...)
+		update := admissionUpdates[ps]
+		for _, p := range toUngate {
+			gated = append(gated, podToUngate{pod: p, update: update})
+		}
 	}
 	return gated, ungatedPerPodSet, nil
 }
@@ -389,10 +430,21 @@ func (r *elasticJobUngater) releaseReclaimedQuota(ctx context.Context, wl *kueue
 	return nil
 }
 
-// sortCandidates orders by completion index, or by name if any Pod lacks a valid index.
-func sortCandidates(log logr.Logger, candidates []*corev1.Pod, wl *kueue.Workload, ps kueue.PodSetReference) []*corev1.Pod {
+// sortCandidates orders by completion index, by newest owning ReplicaSet for
+// elastic Deployments, or by name as a fallback.
+func sortCandidates(
+	ctx context.Context,
+	log logr.Logger,
+	candidates []*corev1.Pod,
+	wl *kueue.Workload,
+	ps kueue.PodSetReference,
+	depResolver *deploymentPodResolver,
+) []*corev1.Pod {
 	if rankToPod, ok := readRanksFromCandidatesIfAvailable(log, candidates, wl, ps); ok {
 		return sortCandidatesByRanks(rankToPod)
+	}
+	if slices.ContainsFunc(candidates, isNativeDeploymentPod) {
+		return depResolver.sortCandidates(ctx, candidates)
 	}
 	return sortCandidatesByName(candidates)
 }
@@ -458,7 +510,8 @@ func (r *elasticJobUngater) Create(e event.TypedCreateEvent[*kueue.Workload]) bo
 }
 
 func (r *elasticJobUngater) Update(e event.TypedUpdateEvent[*kueue.Workload]) bool {
-	return shouldUngate(e.ObjectNew)
+	return shouldUngate(e.ObjectNew) ||
+		(shouldUngate(e.ObjectOld) && workloadslicing.IsReplaced(e.ObjectNew.Status))
 }
 
 func shouldUngate(wl *kueue.Workload) bool {

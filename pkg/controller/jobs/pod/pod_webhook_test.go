@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -40,8 +41,11 @@ import (
 	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 	qcache "sigs.k8s.io/kueue/pkg/cache/queue"
 	schdcache "sigs.k8s.io/kueue/pkg/cache/scheduler"
+	kueueconstants "sigs.k8s.io/kueue/pkg/constants"
 	"sigs.k8s.io/kueue/pkg/controller/constants"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
+	workloaddeployment "sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
+	deploymentconstants "sigs.k8s.io/kueue/pkg/controller/jobs/deployment/constants"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	kubeflowjobs "sigs.k8s.io/kueue/pkg/controller/jobs/kubeflow/jobs"
 	"sigs.k8s.io/kueue/pkg/controller/jobs/mpijob"
@@ -58,6 +62,7 @@ import (
 	testingpytorchjob "sigs.k8s.io/kueue/pkg/util/testingjobs/pytorchjob"
 	testingtfjob "sigs.k8s.io/kueue/pkg/util/testingjobs/tfjob"
 	testingxgboostjob "sigs.k8s.io/kueue/pkg/util/testingjobs/xgboostjob"
+	"sigs.k8s.io/kueue/pkg/workloadslicing"
 )
 
 func TestDefault(t *testing.T) {
@@ -1710,6 +1715,249 @@ func TestValidateUpdate(t *testing.T) {
 				t.Errorf("Expected different list of warnings (-want,+got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestDefaultElasticDeploymentPod(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticDeployments:           true,
+		features.ElasticJobsViaWorkloadSlices: true,
+	})
+
+	ns := utiltesting.MakeNamespaceWrapper("test-ns").Label(corev1.LabelMetadataName, "test-ns").Obj()
+	dep := &appsv1.Deployment{
+		Name:      "web",
+		Namespace: ns.Name,
+		UID:       "dep-uid",
+		Labels:    map[string]string{constants.QueueLabel: "lq"},
+		Annotations: map[string]string{
+			workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+		},
+	}
+	rsTemplate := corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:  "app",
+				Image: "app:v1",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")},
+				},
+			}},
+		},
+	}
+	rs := &appsv1.ReplicaSet{
+		Name:      "web-rs",
+		Namespace: ns.Name,
+		UID:       "rs-uid",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "Deployment",
+			Name:       dep.Name,
+			UID:        dep.UID,
+			Controller: new(true),
+		}},
+		Spec: appsv1.ReplicaSetSpec{Template: rsTemplate},
+	}
+	pod := testingpod.MakePod("web-pod", ns.Name).Obj()
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       rs.Name,
+		UID:        rs.UID,
+		Controller: new(true),
+	}}
+
+	cli := utiltesting.NewClientBuilder(appsv1.AddToScheme).WithObjects(ns, dep, rs).Build()
+	cqCache := schdcache.New(cli)
+	queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+	integrationManager := newTestIntegrationManager(t)
+	if err := workloaddeployment.RegisterIntegration(integrationManager); err != nil {
+		t.Fatalf("RegisterIntegration(deployment) error = %v", err)
+	}
+	t.Cleanup(integrationManager.EnableIntegrationsForTest(t, deploymentconstants.FrameworkName))
+	w := &PodWebhook{
+		integrationManager: integrationManager,
+		client:             cli,
+		queues:             queueManager,
+		namespaceSelector:  &metav1.LabelSelector{},
+		podSelector:        &metav1.LabelSelector{},
+	}
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	if err := w.Default(ctx, pod); err != nil {
+		t.Fatalf("Default() error = %v", err)
+	}
+
+	wantSlice := jobframework.GetWorkloadNameForOwnerWithGVK(dep.Name, dep.UID, appsv1.SchemeGroupVersion.WithKind("Deployment"))
+
+	if !utilpod.HasGate(pod, kueue.ElasticJobSchedulingGate) {
+		t.Errorf("expected ElasticJobSchedulingGate on pod, got %v", pod.Spec.SchedulingGates)
+	}
+	if utilpod.HasGate(pod, podconstants.SchedulingGateName) {
+		t.Errorf("pod must not have pod-integration SchedulingGateName")
+	}
+	if got := pod.Annotations[deploymentconstants.NativeElasticPodAnnotation]; got != "true" {
+		t.Errorf("NativeElasticPodAnnotation = %q, want %q", got, "true")
+	}
+	if got := pod.Annotations[kueue.WorkloadSliceNameAnnotation]; got != wantSlice {
+		t.Errorf("WorkloadSliceNameAnnotation = %q, want %q", got, wantSlice)
+	}
+	if _, hasPodSet := pod.Labels[kueueconstants.PodSetLabel]; hasPodSet {
+		t.Errorf("PodWebhook must not stamp PodSetLabel (stamped by ElasticJobUngater), got %q", pod.Labels[kueueconstants.PodSetLabel])
+	}
+	if _, managed := pod.Labels[kueueconstants.ManagedByKueueLabelKey]; managed {
+		t.Errorf("pod must not be marked with ManagedByKueueLabelKey")
+	}
+	if len(pod.Finalizers) != 0 {
+		t.Errorf("pod must not have pod finalizers, got %v", pod.Finalizers)
+	}
+
+	// Verify MultiKueue worker-side Deployment derives the slice name from MultiKueueOriginUIDAnnotation
+	// while still omitting PodSetLabel (stamped on ungate by ElasticJobUngater).
+	remoteDep := dep.DeepCopy()
+	remoteDep.Name = "web-mk"
+	remoteDep.UID = "worker-dep-uid"
+	remoteDep.ResourceVersion = ""
+	remoteDep.Labels[kueue.MultiKueueOriginLabel] = "manager"
+	remoteDep.Annotations[kueue.MultiKueueOriginUIDAnnotation] = "manager-dep-uid"
+	remoteRS := rs.DeepCopy()
+	remoteRS.Name = "web-mk-rs"
+	remoteRS.UID = "worker-rs-uid"
+	remoteRS.ResourceVersion = ""
+	remoteRS.OwnerReferences[0].Name = remoteDep.Name
+	remoteRS.OwnerReferences[0].UID = remoteDep.UID
+	if err := cli.Create(ctx, remoteDep); err != nil {
+		t.Fatalf("Create(remoteDep) error = %v", err)
+	}
+	if err := cli.Create(ctx, remoteRS); err != nil {
+		t.Fatalf("Create(remoteRS) error = %v", err)
+	}
+	remotePod := testingpod.MakePod("web-mk-pod", ns.Name).
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Obj()
+	remotePod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       remoteRS.Name,
+		UID:        remoteRS.UID,
+		Controller: new(true),
+	}}
+	if err := w.Default(ctx, remotePod); err != nil {
+		t.Fatalf("Default(remotePod) error = %v", err)
+	}
+	wantRemoteSlice := jobframework.GetWorkloadNameForOwnerWithGVK(remoteDep.Name, "manager-dep-uid", appsv1.SchemeGroupVersion.WithKind("Deployment"))
+	if got := remotePod.Annotations[kueue.WorkloadSliceNameAnnotation]; got != wantRemoteSlice {
+		t.Errorf("remotePod WorkloadSliceNameAnnotation = %q, want %q", got, wantRemoteSlice)
+	}
+	if !utilpod.HasGate(remotePod, kueue.ElasticJobSchedulingGate) {
+		t.Errorf("expected ElasticJobSchedulingGate on remotePod, got %v", remotePod.Spec.SchedulingGates)
+	}
+	if _, hasPodSet := remotePod.Labels[kueueconstants.PodSetLabel]; hasPodSet {
+		t.Errorf("PodWebhook must not stamp PodSetLabel on worker pod, got %q", remotePod.Labels[kueueconstants.PodSetLabel])
+	}
+}
+
+func TestDefaultElasticDeploymentPodFailsClosed(t *testing.T) {
+	features.SetFeatureGatesDuringTest(t, map[featuregate.Feature]bool{
+		features.ElasticDeployments:           true,
+		features.ElasticJobsViaWorkloadSlices: true,
+	})
+
+	ns := utiltesting.MakeNamespaceWrapper("test-ns").Label(corev1.LabelMetadataName, "test-ns").Obj()
+	staleDep := &appsv1.Deployment{
+		Name:      "web",
+		Namespace: ns.Name,
+		UID:       "stale-dep-uid",
+		Labels:    map[string]string{constants.QueueLabel: "lq"},
+		Annotations: map[string]string{
+			workloadslicing.EnabledAnnotationKey: workloadslicing.EnabledAnnotationValue,
+		},
+	}
+	nonElasticDep := &appsv1.Deployment{
+		Name:      "legacy",
+		Namespace: ns.Name,
+		UID:       "legacy-uid",
+		Labels:    map[string]string{constants.QueueLabel: "lq"},
+	}
+	rsStaleOwner := &appsv1.ReplicaSet{
+		Name:      "web-rs",
+		Namespace: ns.Name,
+		UID:       "rs-uid",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "Deployment",
+			Name:       staleDep.Name,
+			UID:        "new-dep-uid", // Mismatch simulates stale Deployment cache after delete/recreate.
+			Controller: new(true),
+		}},
+	}
+	rsNonElastic := &appsv1.ReplicaSet{
+		Name:      "legacy-rs",
+		Namespace: ns.Name,
+		UID:       "legacy-rs-uid",
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: appsv1.SchemeGroupVersion.String(),
+			Kind:       "Deployment",
+			Name:       nonElasticDep.Name,
+			UID:        nonElasticDep.UID,
+			Controller: new(true),
+		}},
+	}
+
+	cli := utiltesting.NewClientBuilder(appsv1.AddToScheme).WithObjects(ns, staleDep, nonElasticDep, rsStaleOwner, rsNonElastic).Build()
+	cqCache := schdcache.New(cli)
+	queueManager := qcache.NewManagerForUnitTests(cli, cqCache)
+	integrationManager := newTestIntegrationManager(t)
+	if err := workloaddeployment.RegisterIntegration(integrationManager); err != nil {
+		t.Fatalf("RegisterIntegration(deployment) error = %v", err)
+	}
+	t.Cleanup(integrationManager.EnableIntegrationsForTest(t, deploymentconstants.FrameworkName))
+	w := &PodWebhook{
+		integrationManager:         integrationManager,
+		client:                     cli,
+		queues:                     queueManager,
+		manageJobsWithoutQueueName: true,
+		namespaceSelector:          &metav1.LabelSelector{},
+		podSelector:                &metav1.LabelSelector{},
+	}
+	ctx, _ := utiltesting.ContextWithLog(t)
+
+	// Stale cache (UID mismatch -> FindAncestorJobManagedByKueue returns nil, nil):
+	// must fail closed instead of falling back to standalone Pod management.
+	podStale := testingpod.MakePod("web-pod", ns.Name).
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Obj()
+	podStale.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       rsStaleOwner.Name,
+		UID:        rsStaleOwner.UID,
+		Controller: new(true),
+	}}
+	err := w.Default(ctx, podStale)
+	if !errors.Is(err, jobframework.ErrWorkloadOwnerNotFound) {
+		t.Fatalf("Default(stale cache) error = %v, want ErrWorkloadOwnerNotFound", err)
+	}
+	if _, managed := podStale.Labels[kueueconstants.ManagedByKueueLabelKey]; managed {
+		t.Errorf("failed-closed pod must not fall back to ManagedByKueueLabelKey")
+	}
+	if utilpod.HasGate(podStale, podconstants.SchedulingGateName) {
+		t.Errorf("failed-closed pod must not receive pod-integration SchedulingGateName")
+	}
+
+	// Resolved ancestor is a non-elastic Deployment: must also fail closed.
+	podMismatch := testingpod.MakePod("legacy-pod", ns.Name).
+		Annotation(deploymentconstants.NativeElasticPodAnnotation, "true").
+		Obj()
+	podMismatch.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "ReplicaSet",
+		Name:       rsNonElastic.Name,
+		UID:        rsNonElastic.UID,
+		Controller: new(true),
+	}}
+	if err := w.Default(ctx, podMismatch); err == nil {
+		t.Fatalf("Default(non-elastic ancestor with native elastic marker) error = nil, want error")
 	}
 }
 

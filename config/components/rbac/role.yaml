@@ -137,6 +137,14 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - deployments/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - autoscaling.x-k8s.io
   resources:
   - capacitybuffers

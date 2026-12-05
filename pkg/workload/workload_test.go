@@ -1755,6 +1755,21 @@ func TestPodSetResourcesScaledTo(t *testing.T) {
 				Count:    1,
 			},
 		},
+		"zero-count PodSet with PerPodRequests scales to negative delta": {
+			podSet: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 0}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          0,
+			},
+			newCount: -1,
+			want: PodSetResources{
+				Name:           kueue.DefaultPodSetName,
+				Requests:       resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: -500}),
+				PerPodRequests: resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourceCPU: 500}),
+				Count:          -1,
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -50,9 +50,11 @@ import (
 	"sigs.k8s.io/kueue/pkg/controller/admissionchecks/provisioning"
 	"sigs.k8s.io/kueue/pkg/controller/core"
 	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
+	"sigs.k8s.io/kueue/pkg/controller/elasticjobs"
 	"sigs.k8s.io/kueue/pkg/controller/jobframework"
 	jobcontrollers "sigs.k8s.io/kueue/pkg/controller/jobs"
 	workloadaw "sigs.k8s.io/kueue/pkg/controller/jobs/appwrapper"
+	workloaddeployment "sigs.k8s.io/kueue/pkg/controller/jobs/deployment"
 	workloadjob "sigs.k8s.io/kueue/pkg/controller/jobs/job"
 	workloadjobset "sigs.k8s.io/kueue/pkg/controller/jobs/jobset"
 	workloadpaddlejob "sigs.k8s.io/kueue/pkg/controller/jobs/kubeflow/jobs/paddlejob"
@@ -94,6 +96,7 @@ type cluster struct {
 type managerSetupOptions struct {
 	resourceFormatter *resources.ResourceFormatter
 	cacheSink         func(*schdcache.Cache)
+	waitForPodsReady  *config.WaitForPodsReady
 }
 
 type managerSetupOptionsKey struct{}
@@ -229,6 +232,9 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 		jobframework.WithCache(cCache),
 		jobframework.WithQueues(queues),
 	}
+	if options.waitForPodsReady != nil {
+		jobOptions = append(jobOptions, jobframework.WithWaitForPodsReady(options.waitForPodsReady))
+	}
 	for _, frameworkName := range []string{
 		workloadjob.FrameworkName,
 		workloadjobset.FrameworkName,
@@ -244,11 +250,14 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 		workloadaw.FrameworkName,
 		workloadtrainjob.FrameworkName,
 		workloadleaderworkerset.FrameworkName,
+		workloaddeployment.FrameworkName,
 	} {
 		integrationManager.EnableIntegration(frameworkName)
 	}
 
-	configuration := &config.Configuration{}
+	configuration := &config.Configuration{
+		WaitForPodsReady: options.waitForPodsReady,
+	}
 	mgr.GetScheme().Default(configuration)
 
 	failedCtrl, err := core.SetupControllers(
@@ -489,6 +498,26 @@ func setupManager(ctx context.Context, mgr manager.Manager) *jobframework.Integr
 
 	err = workloadleaderworkerset.SetupWebhook(mgr, jobOptions...)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = workloaddeployment.SetupIndexes(ctx, mgr.GetFieldIndexer())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	deploymentReconciler, err := workloaddeployment.NewReconciler(
+		ctx,
+		mgr.GetClient(),
+		mgr.GetFieldIndexer(),
+		mgr.GetEventRecorder(constants.JobControllerName), jobOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	err = deploymentReconciler.SetupWithManager(mgr)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	err = workloaddeployment.SetupWebhook(mgr, podWebhookOptions...)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+	if features.Enabled(features.ElasticJobsViaWorkloadSlices) {
+		failedCtrl, err = elasticjobs.SetupWithManager(mgr, configuration, nil, nil)
+		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "ElasticJobUngater controller", failedCtrl)
+	}
 
 	err = provisioning.SetupIndexer(ctx, mgr.GetFieldIndexer())
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
