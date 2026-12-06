@@ -188,15 +188,43 @@ func FindLatestAdmittedWorkloadForSlice(ctx context.Context, c client.Client, na
 	if err != nil {
 		return nil, err
 	}
-	var latestAdmittedWl *kueue.Workload
+	return selectLatestUnreplaced(wls), nil
+}
+
+// selectLatestUnreplaced returns the newest Workload in wls that no other
+// Workload in wls replaces. Workloads created in the same second are ordered
+// by UID, which says nothing about their real order, so the replacement link
+// decides first. When every Workload is replaced, it returns the newest one.
+func selectLatestUnreplaced(wls []kueue.Workload) *kueue.Workload {
+	replaced := sets.New[workload.Reference]()
 	for i := range wls {
-		wl := &wls[i]
-		if latestAdmittedWl == nil || wl.CreationTimestamp.After(latestAdmittedWl.CreationTimestamp.Time) ||
-			(wl.CreationTimestamp.Equal(&latestAdmittedWl.CreationTimestamp) && cmp.Compare(wl.UID, latestAdmittedWl.UID) > 0) {
-			latestAdmittedWl = wl
+		if key := ReplacementForKey(&wls[i]); key != nil {
+			replaced.Insert(*key)
 		}
 	}
-	return latestAdmittedWl, nil
+	newer := func(a, b *kueue.Workload) bool {
+		if b == nil {
+			return true
+		}
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c > 0
+		}
+		return cmp.Compare(a.UID, b.UID) >= 0
+	}
+	var latest, fallback *kueue.Workload
+	for i := range wls {
+		wl := &wls[i]
+		if newer(wl, fallback) {
+			fallback = wl
+		}
+		if !replaced.Has(workload.Key(wl)) && newer(wl, latest) {
+			latest = wl
+		}
+	}
+	if latest != nil {
+		return latest
+	}
+	return fallback
 }
 
 // PreviousAdmittedPodSetCounts returns the effective PodSet counts of the
@@ -276,12 +304,10 @@ func FindLatestActiveWorkload(ctx context.Context, clnt client.Client, jobObject
 	if err != nil {
 		return nil, err
 	}
-	for i := range slices.Backward(workloads) {
-		if workload.HasQuotaReservation(&workloads[i]) && !workload.IsEvicted(&workloads[i]) {
-			return &workloads[i], nil
-		}
-	}
-	return nil, nil
+	active := slicesutil.Pick(workloads, func(wl *kueue.Workload) bool {
+		return workload.HasQuotaReservation(wl) && !workload.IsEvicted(wl)
+	})
+	return selectLatestUnreplaced(active), nil
 }
 
 // ScaledDown returns true if the new pod sets represent a scale-down operation.

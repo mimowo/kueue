@@ -404,6 +404,15 @@ func TestFindActiveWorkload(t *testing.T) {
 			workloads:    []*kueue.Workload{origin.Clone().Creation(now).UID("z").Obj(), replacement.Clone().UID("a").Obj()},
 			wantWorkload: origin.Clone().Creation(now).UID("z").Obj(),
 		},
+		"same creation timestamp prefers replacement slice over replaced origin regardless of UID": {
+			workloads: []*kueue.Workload{
+				origin.Clone().Creation(now).UID("z").Obj(),
+				replacement.Clone().Creation(now).UID("a").
+					Annotation(WorkloadSliceReplacementFor, "ns/origin").Obj(),
+			},
+			wantWorkload: replacement.Clone().Creation(now).UID("a").
+				Annotation(WorkloadSliceReplacementFor, "ns/origin").Obj(),
+		},
 	}
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
@@ -2357,6 +2366,22 @@ func TestFindLatestActiveWorkload(t *testing.T) {
 				*live("one", now.Add(-time.Minute)).EvictedAt(now).Obj(),
 				*live("two", now).EvictedAt(now).Obj(),
 			},
+		},
+		"same-second replacement beats replaced slice with higher UID": {
+			workloads: []kueue.Workload{
+				*live("older", now).UID("z").Obj(),
+				*live("newer", now).UID("a").
+					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "older"))).Obj(),
+			},
+			want: "newer",
+		},
+		"same-second pending replacement does not hide replaced active slice": {
+			workloads: []kueue.Workload{
+				*live("older", now).UID("z").Obj(),
+				*testWorkload("pending", testJobObject.Name, testJobObject.UID, now).UID("a").
+					Annotation(WorkloadSliceReplacementFor, string(workload.NewReference("default", "older"))).Obj(),
+			},
+			want: "older",
 		},
 	}
 
