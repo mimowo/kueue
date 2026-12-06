@@ -890,6 +890,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 		}
 		options = append(options, workload.WithPreserveTotalRequests())
 	}
+	specChangedSinceEval := info.LastEvaluatedGeneration != 0 && w.Generation != info.LastEvaluatedGeneration
 	info.Update(log, &w, options...)
 	m.addWorkload(info, q)
 
@@ -900,7 +901,7 @@ func (m *Manager) requeueWorkloadLocked(ctx context.Context, info *workload.Info
 	}
 
 	var added bool
-	if draRequestsRefreshed && reason != RequeueReasonNamespaceMismatch {
+	if (draRequestsRefreshed || specChangedSinceEval) && reason != RequeueReasonNamespaceMismatch {
 		added = cq.requeueIfNotPresent(log, info, true, reason, quotaReservedReason)
 	} else {
 		added = cq.RequeueIfNotPresent(ctx, info, reason, quotaReservedReason)

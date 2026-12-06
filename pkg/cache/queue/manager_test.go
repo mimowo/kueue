@@ -4595,6 +4595,57 @@ func TestRequeueWorkloadWhileInflight(t *testing.T) {
 			t.Errorf("queue assignment = %q, want %q", got, "earth/bar")
 		}
 	})
+
+	t.Run("spec changed while inflight", func(t *testing.T) {
+		ctx, log := utiltesting.ContextWithLog(t)
+		wl := utiltestingapi.MakeWorkload("a", "earth").Queue("foo").Generation(1).
+			PodSets(*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "1").Obj()).Obj()
+		cq := utiltestingapi.MakeClusterQueue("cq").Obj()
+		lq := utiltestingapi.MakeLocalQueue("foo", "earth").ClusterQueue("cq").Obj()
+		cl := utiltesting.NewFakeClient(wl, lq, cq)
+		manager := NewManagerForUnitTests(cl, nil,
+			WithClock(testingclock.NewFakeClock(time.Now())),
+			WithPreemptionExpectations(preemptexpectations.New()))
+		if err := manager.AddLocalQueue(ctx, lq); err != nil {
+			t.Fatalf("Failed adding queue: %v", err)
+		}
+		if err := manager.AddClusterQueue(ctx, cq); err != nil {
+			t.Fatalf("Failed adding clusterQueue: %v", err)
+		}
+		popped := popOneHead(t, manager, "cq")
+		if popped == nil || popped.LastEvaluatedGeneration != 1 {
+			t.Fatalf("popped = %v, want generation 1", popped)
+		}
+
+		// Update the pending workload spec while it is inflight.
+		var w kueue.Workload
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(popped.Obj), &w); err != nil {
+			t.Fatalf("Failed getting workload: %v", err)
+		}
+		w.Generation = 2
+		w.Spec.PodSets = []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Request(corev1.ResourceCPU, "600m").Obj()}
+		if err := cl.Update(ctx, &w); err != nil {
+			t.Fatalf("Failed updating workload: %v", err)
+		}
+		// Deliver the update while inflight so RequeueWorkload applies it.
+		if err := manager.AddOrUpdateWorkload(ctx, log, &w); err != nil {
+			t.Fatalf("AddOrUpdateWorkload() error = %v", err)
+		}
+
+		if !manager.RequeueWorkload(ctx, &popped.Info, RequeueReasonNoFit, QuotaReservedReasonWaitingForQuota) {
+			t.Fatal("RequeueWorkload did not requeue the updated workload")
+		}
+		cqImpl := manager.getClusterQueue("cq")
+		if cqImpl.workloads.GetActive("earth/a") == nil {
+			t.Errorf("updated workload not placed back in active heap (inadmissible=%v)", cqImpl.workloads.inadmissible.hasKey("earth/a"))
+		}
+		if cqImpl.workloads.inadmissible.hasKey("earth/a") {
+			t.Errorf("updated workload unexpectedly placed in inadmissible")
+		}
+		if _, poisoned := cqImpl.hashToBulkMoveReason[popped.SchedulingHash]; poisoned {
+			t.Errorf("new scheduling hash %q was poisoned in hashToBulkMoveReason", popped.SchedulingHash)
+		}
+	})
 }
 
 // TestDeleteLocalQueueReleasesInflight covers deleting a LocalQueue while one of
