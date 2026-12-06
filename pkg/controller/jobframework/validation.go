@@ -125,7 +125,7 @@ func ValidateJobOnUpdate(oldJob, newJob GenericJob, defaultQueueExist func(strin
 	allErrs = append(allErrs, validateUpdateForPrebuiltWorkload(oldJob, newJob)...)
 	allErrs = append(allErrs, validateUpdateForMaxExecTime(oldJob, newJob)...)
 	allErrs = append(allErrs, validateJobUpdateForWorkloadPriorityClassName(oldJob, newJob)...)
-	allErrs = append(allErrs, validatedUpdateForEnabledWorkloadSlice(oldJob, newJob)...)
+	allErrs = append(allErrs, ValidateUpdateForEnabledWorkloadSlice(oldJob, newJob)...)
 	allErrs = append(allErrs, validateUpdateForPartialPreemptionAnnotation(oldJob, newJob)...)
 	allErrs = append(allErrs, ValidateWaitForPodsReadyAnnotationOnUpdate(oldJob.Object(), newJob.Object(), maxTimeoutOnWorkload)...)
 	if features.Enabled(features.AdmissionGatedBy) {
@@ -277,13 +277,13 @@ func validateJobUpdateForWorkloadPriorityClassName(oldJob, newJob GenericJob) fi
 	return ValidateUpdateForWorkloadPriorityClassName(newJob.IsSuspended(), oldJob.Object(), newJob.Object())
 }
 
-// validatedUpdateForEnabledWorkloadSlice validates that the workload-slicing toggle remains immutable on update.
+// ValidateUpdateForEnabledWorkloadSlice validates that the workload-slicing toggle remains immutable on update.
 //
 // It compares the boolean returned by workloadslicing.Enabled for the old and new Job objects.
 // If the value changed, it returns a field.ErrorList with a single field.Invalid pointing at
 // annotations[workloadslicing.EnabledAnnotationKey] and using apivalidation.FieldImmutableErrorMsg.
-// If the value did not change, // it returns nil.
-func validatedUpdateForEnabledWorkloadSlice(oldJob, newJob GenericJob) field.ErrorList {
+// If the value did not change, it returns nil.
+func ValidateUpdateForEnabledWorkloadSlice(oldJob, newJob GenericJob) field.ErrorList {
 	if oldEnabled, newEnabled := workloadslicing.Enabled(oldJob.Object()), workloadslicing.Enabled(newJob.Object()); oldEnabled != newEnabled {
 		return field.ErrorList{field.Invalid(elasticJobAnnotationPath, newEnabled, apivalidation.FieldImmutableErrorMsg)}
 	}
