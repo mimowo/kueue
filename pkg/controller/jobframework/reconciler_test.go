@@ -3830,3 +3830,145 @@ func TestReconcilePrebuiltWorkloadFinishesReplacedSlice(t *testing.T) {
 		}
 	}
 }
+
+type customLoadJob struct {
+	*mocks.MockGenericJob
+	loadFn func(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+}
+
+func (j *customLoadJob) Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error) {
+	return j.loadFn(ctx, c, key)
+}
+
+type customEquivalenceJob struct {
+	*mocks.MockGenericJob
+	equivFn func(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error)
+}
+
+func (j *customEquivalenceJob) EquivalentToWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error) {
+	return j.equivFn(ctx, c, wl)
+}
+
+func TestReconcileGenericJobWithCustomLoad(t *testing.T) {
+	ctx, _ := utiltesting.ContextWithLog(t)
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).Obj()
+	podSets := []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Obj()}
+
+	// Omit obj from the fake client so default client.Get would return NotFound.
+	cl := utiltesting.NewClientBuilder().
+		WithObjects(utiltesting.MakeNamespace("ns")).
+		WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+		Build()
+	rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+	key := types.NamespacedName{Namespace: "ns", Name: "job"}
+
+	mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+	mgj.EXPECT().Object().Return(obj).AnyTimes()
+	mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+	mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+	mgj.EXPECT().IsActive().Return(false).AnyTimes()
+	mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+	mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(podSets, nil).AnyTimes()
+
+	called := false
+	job := &customLoadJob{
+		MockGenericJob: mgj,
+		loadFn: func(_ context.Context, _ client.Client, gotKey *types.NamespacedName) (*LoadResult, error) {
+			called = true
+			if *gotKey != key {
+				t.Errorf("Load key = %v, want %v", *gotKey, key)
+			}
+			return NewLoadResult(false, true), nil
+		},
+	}
+
+	if _, err := rec.ReconcileGenericJob(ctx, controllerruntime.Request{NamespacedName: key}, job); err != nil {
+		t.Fatalf("ReconcileGenericJob() error = %v", err)
+	}
+	if !called {
+		t.Fatal("custom Load was not called")
+	}
+	var wls kueue.WorkloadList
+	if err := cl.List(ctx, &wls); err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(wls.Items) != 1 {
+		t.Fatalf("workload count = %d, want 1", len(wls.Items))
+	}
+}
+
+func TestReconcileGenericJobWithCustomEquivalence(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	cases := map[string]struct {
+		equivalent   bool
+		wantFinished bool
+	}{
+		"equivalent keeps prebuilt workload active": {
+			equivalent:   true,
+			wantFinished: false,
+		},
+		"non-equivalent finishes prebuilt workload as OutOfSync": {
+			equivalent:   false,
+			wantFinished: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(false).
+				PrebuiltWorkloadLabel("wl").Obj()
+			wl := utiltestingapi.MakeWorkload("wl", "ns").Queue("q").
+				ControllerReference(gvk, obj.Name, string(obj.UID)).
+				PodSets(*utiltestingapi.MakePodSet("main", 1).Obj()).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now).Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), obj, wl).
+				WithStatusSubresource(&kueue.Workload{}).
+				WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration}).
+				Build()
+			rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+			mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+			mgj.EXPECT().Object().Return(obj).AnyTimes()
+			mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+			mgj.EXPECT().IsSuspended().Return(false).AnyTimes()
+			mgj.EXPECT().Suspend().AnyTimes()
+			mgj.EXPECT().IsActive().Return(true).AnyTimes()
+			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+			mgj.EXPECT().PodsReady(gomock.Any(), gomock.Any(), gomock.Any()).Return(false).AnyTimes()
+			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(wl.Spec.PodSets, nil).AnyTimes()
+
+			called := false
+			job := &customEquivalenceJob{
+				MockGenericJob: mgj,
+				equivFn: func(context.Context, client.Client, *kueue.Workload) (bool, error) {
+					called = true
+					return tc.equivalent, nil
+				},
+			}
+
+			req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+			if _, err := rec.ReconcileGenericJob(ctx, req, job); err != nil {
+				t.Fatalf("ReconcileGenericJob() error = %v", err)
+			}
+			if !called {
+				t.Fatal("custom EquivalentToWorkload was not called")
+			}
+			var got kueue.Workload
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &got); err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if workload.IsFinished(&got) != tc.wantFinished {
+				t.Errorf("Workload Finished = %v, want %v", workload.IsFinished(&got), tc.wantFinished)
+			}
+			if tc.wantFinished {
+				cond := apimeta.FindStatusCondition(got.Status.Conditions, kueue.WorkloadFinished)
+				if cond == nil || cond.Reason != kueue.WorkloadFinishedReasonOutOfSync {
+					t.Errorf("WorkloadFinished condition = %v, want reason %q", cond, kueue.WorkloadFinishedReasonOutOfSync)
+				}
+			}
+		})
+	}
+}

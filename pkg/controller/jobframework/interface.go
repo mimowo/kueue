@@ -190,8 +190,8 @@ func NewLoadResult(shouldFinalize bool, found bool) *LoadResult {
 // ComposableJob is an optional interface that should be implemented by generic jobs
 // composed of multiple API objects.
 type ComposableJob interface {
-	// Load loads all members of the composable job.
-	Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+	JobWithCustomLoad
+	JobWithCustomEquivalence
 
 	// Run unsuspends all members of the ComposableJob and injects node affinity
 	// with pod set counts extracted from the workload into all members of the job.
@@ -218,9 +218,17 @@ type ComposableJob interface {
 	// EnsureWorkloadOwnedByAllMembers ensures that the provided workload is owned by all specified members.
 	// If not, it adds missing owner references and returns an error if any issue occurs.
 	EnsureWorkloadOwnedByAllMembers(ctx context.Context, c client.Client, r events.EventRecorder, workload *kueue.Workload) error
+}
 
-	// EquivalentToWorkload checks whether the provided workload is equivalent to the target workload.
-	// Returns true if they are equivalent and an error if any issues occur.
+// JobWithCustomLoad is an optional interface for jobs that read more objects
+// than the job itself when they are loaded.
+type JobWithCustomLoad interface {
+	Load(ctx context.Context, c client.Client, key *types.NamespacedName) (*LoadResult, error)
+}
+
+// JobWithCustomEquivalence is an optional interface for jobs that decide
+// themselves whether a Workload still matches the job.
+type JobWithCustomEquivalence interface {
 	EquivalentToWorkload(ctx context.Context, c client.Client, wl *kueue.Workload) (bool, error)
 }
 

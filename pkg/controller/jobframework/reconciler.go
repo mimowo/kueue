@@ -527,8 +527,8 @@ func (r *JobReconciler) ReconcileGenericJob(ctx context.Context, req ctrl.Reques
 // loadJob loads a job from the Kubernetes cluster and determines
 // if it is deleted or should be treated as absent.
 func (r *JobReconciler) loadJob(ctx context.Context, key *types.NamespacedName, job GenericJob) (*LoadResult, error) {
-	if cJob, isComposable := job.(ComposableJob); isComposable {
-		return cJob.Load(ctx, r.client, key)
+	if lJob, hasCustomLoad := job.(JobWithCustomLoad); hasCustomLoad {
+		return lJob.Load(ctx, r.client, key)
 	}
 	obj := job.Object()
 	if err := r.client.Get(ctx, *key, obj); err != nil {
@@ -1900,8 +1900,8 @@ func (r *JobReconciler) ensurePrebuiltWorkloadInSync(ctx context.Context, wl *ku
 		err        error
 	)
 
-	if cj, implements := job.(ComposableJob); implements {
-		equivalent, err = cj.EquivalentToWorkload(ctx, r.client, wl)
+	if eqJob, implements := job.(JobWithCustomEquivalence); implements {
+		equivalent, err = eqJob.EquivalentToWorkload(ctx, r.client, wl)
 	} else {
 		equivalent, err = EquivalentToWorkload(ctx, r.client, job, wl)
 	}
