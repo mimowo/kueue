@@ -433,10 +433,19 @@ func (w *wlReconciler) Reconcile(ctx context.Context, req reconcile.Request) (re
 	}
 
 	// Avoid normal reconciliation on a replaced slice, which could delete or
-	// repoint a still-running remote job. It may nevertheless be the slice
-	// referenced by that worker when the job reaches a terminal state.
+	// repoint a still-running remote job. When the slice reached CheckStateReady,
+	// keep syncing its terminal status from that worker. When it was replaced
+	// before reaching CheckStateReady, delete any unadmitted remote Workload
+	// copies without touching the shared remote job.
 	if !isDeleted && workloadslicing.IsElasticWorkload(wl) && workloadslicing.IsReplaced(wl.Status) {
-		return reconcile.Result{}, w.syncReplacedSliceTerminalStatus(ctx, wl, mkAc.Name, adapter)
+		if mkAc.State == kueue.CheckStateReady {
+			return reconcile.Result{}, w.syncReplacedSliceTerminalStatus(ctx, wl, mkAc.Name, adapter)
+		}
+		var controllerName string
+		if adapter != nil {
+			controllerName = owner.Name
+		}
+		return reconcile.Result{}, w.cleanupUnadmittedReplacedSlice(ctx, wl, mkAc.Name, adapter, controllerName)
 	}
 
 	// Without an adapter, the remote controller objects are found through the remote workloads.
@@ -685,6 +694,31 @@ func (w *wlReconciler) syncReplacedSliceTerminalStatus(
 			"workload", workload.Key(wl), "workerCluster", *wl.Status.ClusterName)
 	}
 	return nil
+}
+
+// cleanupUnadmittedReplacedSlice removes remote Workload copies of a slice
+// that was replaced before reaching CheckStateReady. It skips remote copies
+// that already hold quota or admission, and never deletes the shared remote job.
+func (w *wlReconciler) cleanupUnadmittedReplacedSlice(
+	ctx context.Context,
+	wl *kueue.Workload,
+	acName kueue.AdmissionCheckReference,
+	adapter jobframework.MultiKueueAdapter,
+	controllerName string,
+) error {
+	grp, err := w.readGroup(ctx, wl, acName, adapter, controllerName)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for cluster, remWl := range grp.remotes {
+		if remWl != nil && !workload.HasQuotaReservation(remWl) && !workload.IsAdmitted(remWl) {
+			if err := deleteRemoteWorkload(ctx, grp.remoteClients[cluster], remWl); err != nil {
+				errs = append(errs, fmt.Errorf("deleting superseded unadmitted remote workload on cluster %q: %w", cluster, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // readGroup builds the wlGroup of the local workload. It reads the remote workload from each
