@@ -165,21 +165,16 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 	log.V(4).Info("Identified elastic pods to ungate", "count", len(pods))
 	uids := make([]types.UID, len(pods))
 	for i := range pods {
-		uids[i] = pods[i].UID
+		uids[i] = pods[i].pod.UID
 	}
 	r.expectationsStore.ExpectUIDs(log, sliceKey, uids)
 
 	errs := make([]error, len(pods))
 	_ = parallelize.Until(ctx, len(pods), func(i int) error {
-		pod := pods[i]
+		pod := pods[i].pod
 		var ungated bool
 		e := utilclient.Patch(ctx, r.client, pod, func() (bool, error) {
-			podSetName := utilpod.PodSetName(pod)
-			update, err := admissionUpdateForPodSet(active, podSetName)
-			if err != nil {
-				return false, err
-			}
-			changed, err := refreshPodAdmission(pod, update)
+			changed, err := refreshPodAdmission(pod, pods[i].update)
 			if err != nil {
 				return false, err
 			}
@@ -201,6 +196,11 @@ func (r *elasticJobUngater) Reconcile(ctx context.Context, req reconcile.Request
 		return nil
 	})
 	return reconcile.Result{}, errors.Join(errs...)
+}
+
+type podToUngate struct {
+	pod    *corev1.Pod
+	update podAdmissionUpdate
 }
 
 type podAdmissionUpdate struct {
@@ -280,7 +280,7 @@ func refreshPodAdmission(pod *corev1.Pod, update podAdmissionUpdate) (bool, erro
 // podsToUngate lists the slice's Pods once and returns the Pods to ungate plus the per-PodSet count
 // of already-ungated non-terminal Pods (which consume quota). The caller feeds that count to
 // releaseReclaimedQuota, so a reconcile lists the Pods only once.
-func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]*corev1.Pod, map[kueue.PodSetReference]int32, error) {
+func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload) ([]podToUngate, map[kueue.PodSetReference]int32, error) {
 	log := ctrl.LoggerFrom(ctx)
 	pods, err := workloadslicing.ListPodsForWorkloadSlice(ctx, r.client, wl.Namespace, workloadslicing.SliceName(wl))
 	if err != nil {
@@ -321,7 +321,7 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 	}
 
 	granted := workload.ExtractGrantedPodSetCounts(wl)
-	var gated []*corev1.Pod
+	var gated []podToUngate
 	for ps, candidates := range gatedPerPodSet {
 		// While a partial-preemption request is in flight, cap ungating at the target so Pods
 		// recreated above it stay gated.
@@ -347,7 +347,10 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 			"gatedCount", len(candidates),
 			"ungatingCount", len(toUngate),
 		)
-		gated = append(gated, toUngate...)
+		update := admissionUpdates[ps]
+		for _, p := range toUngate {
+			gated = append(gated, podToUngate{pod: p, update: update})
+		}
 	}
 	return gated, ungatedPerPodSet, nil
 }
