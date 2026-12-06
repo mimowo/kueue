@@ -266,8 +266,9 @@ func (g *wlGroup) removeUnsharedRemoteObjects(ctx context.Context, cluster strin
 // unless another workload of the job still uses it. A job with several workloads (e.g. a
 // LeaderWorkerSet with a workload per group) has a single remote controller object shared by
 // all of them.
+// Slices of an elastic job share one remote controller object too.
 func (g *wlGroup) removeUnsharedObjects(ctx context.Context, cluster string, rc *remoteClient, remWl *kueue.Workload) error {
-	if g.jobHasMultipleWorkloads() {
+	if g.jobHasMultipleWorkloads() || g.IsElasticWorkload() {
 		shared, err := g.hasOtherWorkloadsOnCluster(ctx, cluster)
 		if err != nil {
 			return err
@@ -303,6 +304,14 @@ func deleteRemoteWorkload(ctx context.Context, rc *remoteClient, remWl *kueue.Wo
 // deleted, finished, or evicted, is admitted on or nominated to the cluster. It reads the
 // local workloads only, so that no remote cluster is listed.
 func (g *wlGroup) hasOtherWorkloadsOnCluster(ctx context.Context, cluster string) (bool, error) {
+	if g.IsElasticWorkload() {
+		if shared, err := g.hasOtherElasticSlicesOnCluster(ctx, cluster); err != nil || shared {
+			return shared, err
+		}
+	}
+	if !g.jobHasMultipleWorkloads() {
+		return false, nil
+	}
 	componentWorkloads, err := listComponentWorkloads(ctx, g.localClient, g.local)
 	if err != nil || componentWorkloads == nil {
 		return false, err
@@ -311,6 +320,30 @@ func (g *wlGroup) hasOtherWorkloadsOnCluster(ctx context.Context, cluster string
 		member := &componentWorkloads.Items[i]
 		if member.Name == g.local.Name || !member.DeletionTimestamp.IsZero() ||
 			workload.IsFinished(member) || !workload.HasQuotaReservation(member) {
+			continue
+		}
+		if workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// hasOtherElasticSlicesOnCluster reports whether another active Workload slice
+// in the same chain is admitted on or nominated to cluster. It skips slices
+// that are deleting, finished, evicted, or have no quota reservation.
+func (g *wlGroup) hasOtherElasticSlicesOnCluster(ctx context.Context, cluster string) (bool, error) {
+	sliceList := &kueue.WorkloadList{}
+	if err := g.localClient.List(ctx, sliceList,
+		client.InNamespace(g.local.Namespace),
+		client.MatchingFields{indexer.WorkloadSliceNameKey: workloadslicing.SliceName(g.local)},
+	); err != nil {
+		return false, err
+	}
+	for i := range sliceList.Items {
+		member := &sliceList.Items[i]
+		if member.Name == g.local.Name || !member.DeletionTimestamp.IsZero() ||
+			workload.IsFinished(member) || workload.IsEvicted(member) || !workload.HasQuotaReservation(member) {
 			continue
 		}
 		if workload.ClusterName(member) == cluster || slices.Contains(member.Status.NominatedClusterNames, cluster) {
