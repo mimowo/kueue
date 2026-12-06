@@ -291,6 +291,13 @@ type ElasticWorkloadNameProvider interface {
 	GetWorkloadNameExtraPart() string
 }
 
+// ElasticWorkloadSliceNameProvider is an optional interface for elastic jobs
+// that choose the name of their slice chain. By default the chain has the name
+// of its first Workload slice.
+type ElasticWorkloadSliceNameProvider interface {
+	GetWorkloadSliceName() string
+}
+
 // TopLevelJob is an optional interface used to indicate
 // that the Job owns or manages the Workload object, regardless of the Job's
 // owner references.

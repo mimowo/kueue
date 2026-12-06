@@ -3972,3 +3972,70 @@ func TestReconcileGenericJobWithCustomEquivalence(t *testing.T) {
 		})
 	}
 }
+
+type customSliceNameJob struct {
+	*mocks.MockGenericJob
+	sliceName string
+}
+
+func (j *customSliceNameJob) GetWorkloadSliceName() string {
+	return j.sliceName
+}
+
+func TestReconcileGenericJobWithElasticWorkloadSliceNameProvider(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
+	podSets := []kueue.PodSet{*utiltestingapi.MakePodSet("main", 1).Obj()}
+	cases := map[string]struct {
+		sliceName     string
+		wantSliceName string
+	}{
+		"uses custom slice name when non-empty": {
+			sliceName:     "custom-chain",
+			wantSliceName: "custom-chain",
+		},
+		"falls back to workload name when empty": {
+			sliceName: "",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			obj := testingjob.MakeJob("job", "ns").UID("job-uid").Queue("q").Suspend(true).
+				SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).Obj()
+			cl := utiltesting.NewClientBuilder().
+				WithObjects(utiltesting.MakeNamespace("ns"), obj).
+				WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
+				Build()
+			rec := NewReconciler(cl, &utiltesting.EventRecorder{})
+
+			mgj := mocks.NewMockGenericJob(gomock.NewController(t))
+			mgj.EXPECT().Object().Return(obj).AnyTimes()
+			mgj.EXPECT().GVK().Return(gvk).AnyTimes()
+			mgj.EXPECT().IsSuspended().Return(true).AnyTimes()
+			mgj.EXPECT().IsActive().Return(false).AnyTimes()
+			mgj.EXPECT().Finished(gomock.Any()).Return("", false, false).AnyTimes()
+			mgj.EXPECT().PodSets(gomock.Any(), gomock.Any()).Return(podSets, nil).AnyTimes()
+			job := &customSliceNameJob{MockGenericJob: mgj, sliceName: tc.sliceName}
+
+			req := controllerruntime.Request{NamespacedName: client.ObjectKeyFromObject(obj)}
+			if _, err := rec.ReconcileGenericJob(ctx, req, job); err != nil {
+				t.Fatalf("ReconcileGenericJob() error = %v", err)
+			}
+			var wls kueue.WorkloadList
+			if err := cl.List(ctx, &wls); err != nil {
+				t.Fatalf("List() error = %v", err)
+			}
+			if len(wls.Items) != 1 {
+				t.Fatalf("workload count = %d, want 1", len(wls.Items))
+			}
+			want := tc.wantSliceName
+			if want == "" {
+				want = wls.Items[0].Name
+			}
+			if got := wls.Items[0].Annotations[kueue.WorkloadSliceNameAnnotation]; got != want {
+				t.Errorf("WorkloadSliceNameAnnotation = %q, want %q", got, want)
+			}
+		})
+	}
+}

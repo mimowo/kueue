@@ -2317,7 +2317,14 @@ func prepareWorkloadSlice(ctx context.Context, clnt client.Client, job GenericJo
 	switch len(workloadSlices) {
 	case 0:
 		// First workload - set origin name to itself.
-		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, wl.Name)
+		// A job can provide its own name for the chain.
+		originName := wl.Name
+		if provider, ok := job.(ElasticWorkloadSliceNameProvider); ok {
+			if name := provider.GetWorkloadSliceName(); name != "" {
+				originName = name
+			}
+		}
+		metav1.SetMetaDataAnnotation(&wl.ObjectMeta, kueue.WorkloadSliceNameAnnotation, originName)
 		return nil
 	case 1:
 		// Scale-up event - link to old slice and carry origin name.
