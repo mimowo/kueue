@@ -12859,3 +12859,54 @@ func TestRecordWorkloadAdmissionEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotaResourcesToReserveClampsNegativeUsage(t *testing.T) {
+	ctx, log := utiltesting.ContextWithLog(t)
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		Cohort("cohort").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("f1").
+				ResourceQuotaWrapper(corev1.ResourceCPU).NominalQuota("2").Append().
+				Obj(),
+			*utiltestingapi.MakeFlavorQuotas("f2").
+				ResourceQuotaWrapper(corev1.ResourceCPU).NominalQuota("2").Append().
+				Obj(),
+		).Obj()
+	cache := schdcache.New(utiltesting.NewFakeClient())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("f1").Obj())
+	cache.AddOrUpdateResourceFlavor(log, utiltestingapi.MakeResourceFlavor("f2").Obj())
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("AddClusterQueue() error = %v", err)
+	}
+	snap, err := cache.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+
+	fr1 := resources.FlavorResource{Flavor: "f1", Resource: corev1.ResourceCPU}
+	fr2 := resources.FlavorResource{Flavor: "f2", Resource: corev1.ResourceCPU}
+	e := &entry{
+		assignment: flavorassigner.Assignment{
+			PodSets:   []flavorassigner.PodSetAssignment{{Name: kueue.DefaultPodSetName}},
+			Borrowing: 1,
+			Usage: workload.Usage{
+				Quota: workload.ResourceUsage{
+					Assigned: resources.FlavorResourceQuantities{
+						fr1: resources.NewAmount(-500),
+						fr2: resources.NewAmount(1500),
+					},
+				},
+			},
+		},
+	}
+	e.assignment.SetRepresentativeMode(flavorassigner.Preempt)
+
+	got := quotaResourcesToReserve(e, snap.ClusterQueue("cq"))
+	want := resources.FlavorResourceQuantities{
+		fr1: resources.NewAmount(0),
+		fr2: resources.NewAmount(1500),
+	}
+	if diff := cmp.Diff(want, got, cmp.Comparer(func(a, b resources.Amount) bool { return a.Equal(b) })); diff != "" {
+		t.Errorf("quotaResourcesToReserve() (-want,+got):\n%s", diff)
+	}
+}
