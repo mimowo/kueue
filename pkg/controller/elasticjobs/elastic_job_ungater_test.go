@@ -1903,3 +1903,68 @@ func TestUngaterReleasesReclaimedQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestUngaterSkipsTerminatingGatedPods(t *testing.T) {
+	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
+	now := time.Now().Truncate(time.Second)
+
+	wl := utiltestingapi.MakeWorkload("wl", "ns").
+		Finalizers(kueue.ResourceInUseFinalizerName).
+		Annotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
+		Annotation(kueue.WorkloadSliceNameAnnotation, "wl").
+		ControllerReference(rayClusterGVK, "ray", "ray-uid").
+		PodSets(*utiltestingapi.MakePodSet(workersPodSet, 1).Request(corev1.ResourceCPU, "1").Obj()).
+		ReserveQuotaAt(
+			utiltestingapi.MakeAdmission("cq").
+				PodSets(utiltestingapi.MakePodSetAssignment(workersPodSet).
+					Assignment(corev1.ResourceCPU, "flavor", "1").
+					Count(1).
+					Obj()).
+				Obj(), now,
+		).
+		AdmittedAt(true, now).
+		Obj()
+
+	// pod-deleting is older than pod-live so it would be picked first if not skipped.
+	deletingPod := makeElasticPodForPodSet("pod-deleting", workersPodSet).
+		CreationTimestamp(now.Add(-time.Minute)).
+		Gate(kueue.ElasticJobSchedulingGate).
+		Finalizer("example.com/keep").
+		DeletionTimestamp(now).
+		Obj()
+	livePod := makeElasticPodForPodSet("pod-live", workersPodSet).
+		CreationTimestamp(now).
+		Gate(kueue.ElasticJobSchedulingGate).
+		Obj()
+
+	ctx, _ := utiltesting.ContextWithLog(t)
+	kClient := utiltesting.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
+		WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
+		WithObjects(wl, deletingPod, livePod).
+		Build()
+
+	ungater := &elasticJobUngater{
+		client:            kClient,
+		clock:             testingclock.NewFakeClock(now),
+		expectationsStore: expectations.NewStore(ControllerName),
+	}
+
+	if _, err := ungater.Reconcile(ctx, reconcile.Request{Namespace: "ns", Name: "wl"}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	var gotDeleting, gotLive corev1.Pod
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: deletingPod.Name}, &gotDeleting); err != nil {
+		t.Fatalf("Get(%s) error = %v", deletingPod.Name, err)
+	}
+	if err := kClient.Get(ctx, types.NamespacedName{Namespace: "ns", Name: livePod.Name}, &gotLive); err != nil {
+		t.Fatalf("Get(%s) error = %v", livePod.Name, err)
+	}
+	if len(gotDeleting.Spec.SchedulingGates) != 1 {
+		t.Errorf("%s should stay gated while terminating, got gates %v", deletingPod.Name, gotDeleting.Spec.SchedulingGates)
+	}
+	if len(gotLive.Spec.SchedulingGates) != 0 {
+		t.Errorf("%s should be ungated, got gates %v", livePod.Name, gotLive.Spec.SchedulingGates)
+	}
+}

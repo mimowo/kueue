@@ -296,6 +296,9 @@ func (r *elasticJobUngater) podsToUngate(ctx context.Context, wl *kueue.Workload
 		}
 		ps := utilpod.PodSetName(p)
 		if utilpod.HasGate(p, kueue.ElasticJobSchedulingGate) {
+			if !p.DeletionTimestamp.IsZero() {
+				continue
+			}
 			update, found := admissionUpdates[ps]
 			if !found {
 				var err error
