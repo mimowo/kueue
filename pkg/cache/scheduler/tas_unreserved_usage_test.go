@@ -19,6 +19,9 @@ package scheduler
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1304,5 +1307,189 @@ func TestUnreservedTASUsageForConcurrentAdmissionVariant(t *testing.T) {
 	reserved.add(&workload.Info{Obj: variant})
 	if got := cache.unreservedTASUsage(reserved); len(got) != 0 {
 		t.Fatalf("variant double-counted its parent's bound Pod: %v", got)
+	}
+}
+
+func TestIncrementalResidualTASMatchesFullScan(t *testing.T) {
+	ctx := t.Context()
+	log := logr.Discard()
+	clientBuilder := utiltesting.NewClientBuilder()
+	if err := utiltesting.AsIndexer(clientBuilder).IndexField(ctx, &corev1.LimitRange{},
+		coreindexer.LimitRangeHasContainerOrPodType, coreindexer.IndexLimitRangeHasContainerOrPodType); err != nil {
+		t.Fatalf("Failed to set up client indexes: %v", err)
+	}
+	cache := New(clientBuilder.Build())
+	topology := utiltestingapi.MakeDefaultOneLevelTopology("topology")
+	flavorA := utiltestingapi.MakeResourceFlavor("tas-a").TopologyName("topology").Obj()
+	flavorB := utiltestingapi.MakeResourceFlavor("tas-b").TopologyName("topology").Obj()
+	cq := utiltestingapi.MakeClusterQueue("cq").
+		ResourceGroup(
+			*utiltestingapi.MakeFlavorQuotas("tas-a").Resource(corev1.ResourceCPU, "100").Obj(),
+			*utiltestingapi.MakeFlavorQuotas("tas-b").Resource(corev1.ResourceCPU, "100").Obj(),
+		).
+		Obj()
+	cache.AddOrUpdateTopology(log, topology)
+	cache.AddOrUpdateResourceFlavor(log, flavorA)
+	cache.AddOrUpdateResourceFlavor(log, flavorB)
+	if err := cache.AddClusterQueue(ctx, cq); err != nil {
+		t.Fatalf("Failed to add ClusterQueue: %v", err)
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	now := time.Now()
+	jobGVK := batchv1.SchemeGroupVersion.WithKind("Job")
+	podGVK := corev1.SchemeGroupVersion.WithKind("Pod")
+	wlNames := []string{"wl-0", "wl-1", "wl-2", "wl-3", "wl-4", "wl-5"}
+	podNames := []string{"pod-0", "pod-1", "pod-2", "pod-3", "pod-4", "pod-5", "pod-6", "pod-7"}
+	nodes := []string{"node-a", "node-b", "node-c"}
+	jobUIDs := []string{"job-0", "job-1", "job-2"}
+
+	makeRandomWorkload := func(name string) *kueue.Workload {
+		hostA := nodes[rng.IntN(len(nodes))]
+		hostB := nodes[rng.IntN(len(nodes))]
+		psA := utiltestingapi.MakePodSet(kueue.DefaultPodSetName, 1).
+			Request(corev1.ResourceCPU, "1").
+			RequiredTopologyRequest(corev1.LabelHostname).
+			Obj()
+		psaA := utiltestingapi.MakePodSetAssignment(kueue.DefaultPodSetName).
+			Assignment(corev1.ResourceCPU, "tas-a", "1").
+			TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+				Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{hostA}, 1).Obj()).Obj()).
+			Obj()
+		wb := utiltestingapi.MakeWorkload(name, "ns").UID(types.UID(name + "-uid"))
+		if rng.IntN(2) == 0 {
+			wb.PodSets(*psA).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psaA).Obj(), now)
+		} else {
+			psB := utiltestingapi.MakePodSet("other", 1).
+				Request(corev1.ResourceCPU, "1").
+				RequiredTopologyRequest(corev1.LabelHostname).
+				Obj()
+			psaB := utiltestingapi.MakePodSetAssignment("other").
+				Assignment(corev1.ResourceCPU, "tas-b", "1").
+				TopologyAssignment(utiltestingapi.MakeTopologyAssignment([]string{corev1.LabelHostname}).
+					Domain(utiltestingapi.MakeTopologyDomainAssignment([]string{hostB}, 1).Obj()).Obj()).
+				Obj()
+			wb.PodSets(*psA, *psB).
+				ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(psaA, psaB).Obj(), now)
+		}
+		switch rng.IntN(4) {
+		case 0:
+			// No owners.
+		case 1:
+			j := jobUIDs[rng.IntN(len(jobUIDs))]
+			wb.OwnerReference(jobGVK, j, j)
+		case 2:
+			p := podNames[rng.IntN(len(podNames))]
+			wb.OwnerReference(podGVK, p, p+"-uid")
+		case 3:
+			p1 := podNames[rng.IntN(len(podNames))]
+			p2 := podNames[rng.IntN(len(podNames))]
+			wb.OwnerReference(podGVK, p1, p1+"-uid").OwnerReference(podGVK, p2, p2+"-uid")
+		}
+		if rng.IntN(3) == 0 {
+			wb.Annotation(kueue.WorkloadSliceNameAnnotation, wlNames[rng.IntN(len(wlNames))])
+		}
+		return wb.Obj()
+	}
+
+	makeRandomPod := func(name string) *corev1.Pod {
+		host := nodes[rng.IntN(len(nodes))]
+		p := testingpod.MakePod(name, "ns").
+			UID(name+"-uid").
+			NodeName(host).
+			Request(corev1.ResourceCPU, strconv.Itoa(1+rng.IntN(2)))
+		if rng.IntN(5) != 0 {
+			p.Annotation(kueue.WorkloadAnnotation, wlNames[rng.IntN(len(wlNames))])
+		}
+		if rng.IntN(3) == 0 {
+			p.Annotation(kueue.WorkloadSliceNameAnnotation, wlNames[rng.IntN(len(wlNames))])
+		}
+		if rng.IntN(4) != 0 {
+			j := jobUIDs[rng.IntN(len(jobUIDs))]
+			p.OwnerReferenceWithUID(j, jobGVK, j)
+		}
+		podObj := p.Obj()
+		switch rng.IntN(3) {
+		case 0:
+			podObj.Labels = map[string]string{constants.PodSetLabel: string(kueue.DefaultPodSetName)}
+		case 1:
+			podObj.Labels = map[string]string{constants.PodSetLabel: "other"}
+		}
+		if rng.IntN(4) != 0 {
+			podObj.Spec.NodeSelector = map[string]string{corev1.LabelHostname: nodes[rng.IntN(len(nodes))]}
+		}
+		if rng.IntN(5) == 0 {
+			podObj.DeletionTimestamp = new(metav1.Now())
+		}
+		return podObj
+	}
+
+	sortPods := func(pods []tasPodUsageValue) []tasPodUsageValue {
+		out := slices.Clone(pods)
+		slices.SortFunc(out, func(a, b tasPodUsageValue) int {
+			if a.podKey.Namespace != b.podKey.Namespace {
+				if a.podKey.Namespace < b.podKey.Namespace {
+					return -1
+				}
+				return 1
+			}
+			if a.podKey.Name < b.podKey.Name {
+				return -1
+			}
+			if a.podKey.Name > b.podKey.Name {
+				return 1
+			}
+			return 0
+		})
+		return out
+	}
+
+	for step := range 1500 {
+		switch rng.IntN(10) {
+		case 0, 1, 2:
+			wl := makeRandomWorkload(wlNames[rng.IntN(len(wlNames))])
+			cache.AddOrUpdateWorkload(ctx, log, wl)
+		case 3:
+			wl := makeRandomWorkload(wlNames[rng.IntN(len(wlNames))])
+			if rng.IntN(2) == 0 {
+				wl.Status.Admission = nil
+				wl.Status.Conditions = []metav1.Condition{{Type: kueue.WorkloadEvicted, Status: metav1.ConditionTrue}}
+				_ = cache.DeleteWorkload(log, workload.Key(wl), wl)
+			} else {
+				_, _ = cache.ForgetWorkload(log, wl)
+			}
+		case 4, 5, 6:
+			pod := makeRandomPod(podNames[rng.IntN(len(podNames))])
+			cache.TASCache().UpdateTASPodUsage(pod, log)
+		case 7:
+			key := client.ObjectKey{Namespace: "ns", Name: podNames[rng.IntN(len(podNames))]}
+			cache.TASCache().DeleteTASPodUsageByKey(key, log)
+		case 8:
+			if rng.IntN(2) == 0 {
+				cache.DeleteResourceFlavor(log, flavorA)
+			} else {
+				cache.AddOrUpdateResourceFlavor(log, flavorA)
+			}
+		case 9:
+			if rng.IntN(2) == 0 {
+				cache.DeleteTopology(log, kueue.TopologyReference(topology.Name))
+			} else {
+				cache.AddOrUpdateTopology(log, topology)
+			}
+		}
+
+		gotUsage, gotPods := cache.tasCache.unreservedTASUsageAndPods()
+		cache.tasCache.RLock()
+		wantUsage, wantPods := cache.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(cache.tasCache.reservations)
+		cache.tasCache.RUnlock()
+
+		if diff := cmp.Diff(wantUsage, gotUsage, cmpopts.EquateEmpty(), cmp.Comparer(resources.Equal)); diff != "" {
+			t.Fatalf("step %d: cached residual usage mismatch (-want,+got):\n%s", step, diff)
+		}
+		if diff := cmp.Diff(sortPods(wantPods), sortPods(gotPods), cmpopts.EquateEmpty(),
+			cmp.AllowUnexported(tasPodUsageValue{}), cmp.Comparer(resources.Equal)); diff != "" {
+			t.Fatalf("step %d: cached residual Pods mismatch (-want,+got):\n%s", step, diff)
+		}
 	}
 }

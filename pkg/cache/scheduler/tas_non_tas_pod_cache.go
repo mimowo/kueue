@@ -44,9 +44,20 @@ type nonTasUsageCache struct {
 	tasPodsByWorkload      map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasPodsBySliceWorkload map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue
 	tasNodeUsage           map[workload.Reference]map[string]resources.Requests
+	dirtyWorkloads         map[workload.Reference]struct{}
+	cachedResidual         map[workload.Reference]cachedWorkloadResidual
 	releasingTASWorkloads  map[releasedTASWorkloadKey]releasedTASWorkload
 	deletedWorkloadsByPod  map[client.ObjectKey]map[releasedTASWorkloadKey]types.UID
 	lock                   sync.RWMutex
+}
+
+type cachedWorkloadResidual struct {
+	// allUncovered means every Pod in tasPodsByWorkload[ref] is residual, so
+	// tasNodeUsage[ref] already holds the exact per-node usage.
+	allUncovered bool
+	// nodeUsage holds summed per-node usage when only a subset of Pods is residual.
+	nodeUsage map[string]resources.Requests
+	pods      []*tasPodUsageValue
 }
 
 type podUsageValue struct {
@@ -194,6 +205,7 @@ func (n *nonTasUsageCache) updateTASPodUsage(pod *corev1.Pod, log logr.Logger) s
 		n.removeDeletedPodIntent(key, old.podUID)
 	}
 	n.addTASNodeUsage(value)
+	n.markWorkloadDirtyLocked(value.workload)
 	if oldNode != value.node || identityChanged ||
 		(hadOld && (old.deleting != value.deleting || old.podSet != value.podSet ||
 			old.nodeSelectorHostname != value.nodeSelectorHostname || requestsDecreased(old.usage, value.usage))) {
@@ -340,7 +352,158 @@ func (n *nonTasUsageCache) removeTASPodUsage(key client.ObjectKey, log logr.Logg
 	if len(nodes) == 0 {
 		delete(n.tasNodeUsage, old.workload)
 	}
+	n.markWorkloadDirtyLocked(old.workload)
 	return old.node
+}
+
+func (n *nonTasUsageCache) markWorkloadDirtyLocked(ref workload.Reference) {
+	if n.dirtyWorkloads == nil {
+		n.dirtyWorkloads = make(map[workload.Reference]struct{})
+	}
+	n.dirtyWorkloads[ref] = struct{}{}
+}
+
+func (n *nonTasUsageCache) markReservationKeyDirtyLocked(key workload.Reference) {
+	if _, tracked := n.tasPodsByWorkload[key]; tracked {
+		n.markWorkloadDirtyLocked(key)
+	} else if _, cached := n.cachedResidual[key]; cached {
+		n.markWorkloadDirtyLocked(key)
+	}
+	for _, pod := range n.tasPodsBySliceWorkload[key] {
+		n.markWorkloadDirtyLocked(pod.workload)
+	}
+}
+
+// markReservationKeysDirty invalidates cached residual accounting for any
+// Workload whose bound Pods reference ref or one of its changed aliases.
+func (n *nonTasUsageCache) markReservationKeysDirty(ref workload.Reference, oldAliases, newAliases []workload.Reference) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.markReservationKeyDirtyLocked(ref)
+	for _, alias := range oldAliases {
+		n.markReservationKeyDirtyLocked(alias)
+	}
+	for _, alias := range newAliases {
+		n.markReservationKeyDirtyLocked(alias)
+	}
+}
+
+func (n *nonTasUsageCache) buildReleasingLookupsLocked() (tasReservations, map[client.ObjectKey]types.UID) {
+	releasing := make(tasReservations, len(n.releasingTASWorkloads))
+	releasingPods := make(map[client.ObjectKey]types.UID)
+	for key, entry := range n.releasingTASWorkloads {
+		if entry.deleted {
+			maps.Copy(releasingPods, entry.pods)
+			continue
+		}
+		releasing.list(tasReservation{ref: key.ref, aliases: entry.aliases, owners: entry.owners})
+	}
+	return releasing, releasingPods
+}
+
+func (n *nonTasUsageCache) recomputeWorkloadResidualLocked(ref workload.Reference, reservations tasReservations) {
+	pods := n.tasPodsByWorkload[ref]
+	if len(pods) == 0 {
+		delete(n.cachedResidual, ref)
+		return
+	}
+	hasReservation := ref != "" && len(reservations[ref]) != 0
+	if !hasReservation {
+		for _, pod := range pods {
+			if len(reservations[pod.sliceWorkload]) != 0 {
+				hasReservation = true
+				break
+			}
+		}
+	}
+	if !hasReservation {
+		if n.cachedResidual == nil {
+			n.cachedResidual = make(map[workload.Reference]cachedWorkloadResidual)
+		}
+		podList := make([]*tasPodUsageValue, 0, len(pods))
+		for _, pod := range pods {
+			podList = append(podList, pod)
+		}
+		n.cachedResidual[ref] = cachedWorkloadResidual{
+			allUncovered: true,
+			pods:         podList,
+		}
+		return
+	}
+	var uncovered []*tasPodUsageValue
+	var nodeUsage map[string]resources.Requests
+	for _, pod := range pods {
+		if !reservations.covers(*pod) {
+			if nodeUsage == nil {
+				nodeUsage = make(map[string]resources.Requests)
+			}
+			usage := resources.NewRequests()
+			usage.Add(pod.usage)
+			usage.Add(resources.OnePodRequest)
+			addResidualTASUsage(nodeUsage, pod.node, usage)
+			uncovered = append(uncovered, pod)
+		}
+	}
+	if len(uncovered) == 0 {
+		delete(n.cachedResidual, ref)
+		return
+	}
+	if n.cachedResidual == nil {
+		n.cachedResidual = make(map[workload.Reference]cachedWorkloadResidual)
+	}
+	n.cachedResidual[ref] = cachedWorkloadResidual{
+		nodeUsage: nodeUsage,
+		pods:      uncovered,
+	}
+}
+
+func (n *nonTasUsageCache) snapshotCachedResidualLocked() (map[string]resources.Requests, []tasPodUsageValue) {
+	if len(n.cachedResidual) == 0 {
+		return nil, nil
+	}
+	releasing, releasingPods := n.buildReleasingLookupsLocked()
+	result := make(map[string]resources.Requests)
+	var residualPods []tasPodUsageValue
+	for ref, entry := range n.cachedResidual {
+		nodeUsages := entry.nodeUsage
+		if entry.allUncovered {
+			nodeUsages = n.tasNodeUsage[ref]
+		}
+		for node, usage := range nodeUsages {
+			addResidualTASUsage(result, node, usage)
+		}
+		for _, pod := range entry.pods {
+			podVal := *pod
+			uid, known := releasingPods[podVal.podKey]
+			podVal.releasing = (known && uid == podVal.podUID) || releasing.covers(podVal)
+			residualPods = append(residualPods, podVal)
+		}
+	}
+	return result, residualPods
+}
+
+// unreservedTASUsageAndPodsCached returns residual usage and Pods using the
+// incremental per-Workload cache. Callers must notify markReservationKeysDirty
+// on every reservation mutation and hold tasCache.RLock across the call.
+func (n *nonTasUsageCache) unreservedTASUsageAndPodsCached(reservations tasReservations) (map[string]resources.Requests, []tasPodUsageValue) {
+	if !features.Enabled(features.TASResidualPodAccounting) {
+		return nil, nil
+	}
+	n.lock.RLock()
+	if len(n.dirtyWorkloads) == 0 {
+		usage, pods := n.snapshotCachedResidualLocked()
+		n.lock.RUnlock()
+		return usage, pods
+	}
+	n.lock.RUnlock()
+
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	for ref := range n.dirtyWorkloads {
+		n.recomputeWorkloadResidualLocked(ref, reservations)
+	}
+	clear(n.dirtyWorkloads)
+	return n.snapshotCachedResidualLocked()
 }
 
 // unreservedTASUsage builds the residual physical usage from the Pod event
@@ -359,15 +522,7 @@ func (n *nonTasUsageCache) unreservedTASUsageAndPods(reservations tasReservation
 	defer n.lock.RUnlock()
 	result := make(map[string]resources.Requests)
 	var residualPods []tasPodUsageValue
-	releasing := make(tasReservations, len(n.releasingTASWorkloads))
-	releasingPods := make(map[client.ObjectKey]types.UID)
-	for key, entry := range n.releasingTASWorkloads {
-		if entry.deleted {
-			maps.Copy(releasingPods, entry.pods)
-			continue
-		}
-		releasing.list(tasReservation{ref: key.ref, aliases: entry.aliases, owners: entry.owners})
-	}
+	releasing, releasingPods := n.buildReleasingLookupsLocked()
 	addPod := func(pod *tasPodUsageValue) {
 		usage := resources.NewRequests()
 		usage.Add(pod.usage)

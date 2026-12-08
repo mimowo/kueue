@@ -104,32 +104,37 @@ func (r tasReservations) list(reservation tasReservation) {
 
 // add lists the reservation of wi in place of the one that its reference had.
 // The owners, aliases, and hostname assignments of wi are read here, so add
-// must be called again when wi is updated.
-func (r tasReservations) add(wi *workload.Info) {
+// must be called again when wi is updated. It returns the reference and any
+// old/new alias keys whose reservation buckets changed.
+func (r tasReservations) add(wi *workload.Info) (ref workload.Reference, oldAliases, newAliases []workload.Reference, ok bool) {
 	if wi == nil || wi.Obj == nil {
-		return
+		return "", nil, nil, false
 	}
-	ref := workload.Key(wi.Obj)
-	r.remove(ref)
+	ref = workload.Key(wi.Obj)
+	oldAliases, _ = r.remove(ref)
+	newAliases = workload.Aliases(wi.Obj)
 	r.list(tasReservation{
 		ref:               ref,
-		aliases:           workload.Aliases(wi.Obj),
+		aliases:           newAliases,
 		owners:            newTASReservationOwnerIndex(wi.Obj),
 		hostnamesByPodSet: reservationHostnames(wi.TotalRequests),
 	})
+	return ref, oldAliases, newAliases, true
 }
 
-// remove unlists the reservation of the Workload with the reference, if any.
-func (r tasReservations) remove(ref workload.Reference) {
+// remove unlists the reservation of the Workload with the reference, if any,
+// returning its former alias keys and whether a reservation was removed.
+func (r tasReservations) remove(ref workload.Reference) ([]workload.Reference, bool) {
 	i := slices.IndexFunc(r[ref], func(listed tasReservation) bool { return listed.ref == ref })
 	if i < 0 {
-		return
+		return nil, false
 	}
 	aliases := r[ref][i].aliases
 	r.unlist(ref, ref)
 	for _, alias := range aliases {
 		r.unlist(alias, ref)
 	}
+	return aliases, true
 }
 
 // unlist drops the reservation of the Workload with the reference ref from

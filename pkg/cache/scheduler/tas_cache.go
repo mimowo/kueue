@@ -66,6 +66,8 @@ func NewTASCache(client client.Client, resourceFormatter *resources.ResourceForm
 			tasPodsByWorkload:      make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue),
 			tasPodsBySliceWorkload: make(map[workload.Reference]map[types.NamespacedName]*tasPodUsageValue),
 			tasNodeUsage:           make(map[workload.Reference]map[string]resources.Requests),
+			dirtyWorkloads:         make(map[workload.Reference]struct{}),
+			cachedResidual:         make(map[workload.Reference]cachedWorkloadResidual),
 			lock:                   sync.RWMutex{},
 		},
 		nodesCache:   newNodesCache(),
@@ -164,7 +166,9 @@ func (t *tasCache) deleteFlavorCache(name kueue.ResourceFlavorReference) {
 	}
 	for ref := range deleted.wlUsage {
 		if !t.holdsWorkloadUsage(ref) {
-			t.reservations.remove(ref)
+			if oldAliases, removed := t.reservations.remove(ref); removed {
+				t.nonTasUsageCache.markReservationKeysDirty(ref, oldAliases, nil)
+			}
 		}
 	}
 }
@@ -202,9 +206,11 @@ func (t *tasCache) updateWorkloadUsage(log logr.Logger, wi *workload.Info, op us
 		}
 	}
 	if holdsUsage && features.Enabled(features.TASResidualPodAccounting) {
-		t.reservations.add(wi)
-	} else {
-		t.reservations.remove(key)
+		if ref, oldAliases, newAliases, ok := t.reservations.add(wi); ok {
+			t.nonTasUsageCache.markReservationKeysDirty(ref, oldAliases, newAliases)
+		}
+	} else if oldAliases, removed := t.reservations.remove(key); removed {
+		t.nonTasUsageCache.markReservationKeysDirty(key, oldAliases, nil)
 	}
 }
 
@@ -214,7 +220,7 @@ func (t *tasCache) unreservedTASUsageAndPods() (map[string]resources.Requests, [
 	}
 	t.RLock()
 	defer t.RUnlock()
-	return t.nonTasUsageCache.unreservedTASUsageAndPods(t.reservations)
+	return t.nonTasUsageCache.unreservedTASUsageAndPodsCached(t.reservations)
 }
 
 // UpdateNonTASUsage updates the non-TAS resource usage cache for the pod.
