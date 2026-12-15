@@ -152,6 +152,14 @@ func askPreferringRack(t *testing.T, snapshot *TASFlavorSnapshot, evaluator simu
 func corruptSharedMatching(snapshot *TASFlavorSnapshot) {
 	for _, shared := range snapshot.counts.matchesByCondition {
 		clear(shared.scores)
+		if shared.match != nil {
+			clear(shared.match.leafScores)
+		}
+	}
+	for _, table := range snapshot.counts.shared {
+		for _, set := range table.sets {
+			clear(set.domainScores)
+		}
 	}
 }
 

@@ -87,6 +87,11 @@ type leafSetCounts struct {
 	// domainPods is, by domain.idx, the sum of leafPods over the leaves of the
 	// set below the domain.
 	domainPods []int32
+	// domainScores is, by domain.idx, the preferred-affinity score of each
+	// domain: a matching leaf's own score on the leaf, and for non-leaf domains
+	// the sum of scores over matching leaves below it that have podCount > 0.
+	// Nil when match.leafScores is nil.
+	domainScores []int64
 	// resources counts the leaves of the set per resource keeping them from
 	// holding one pod.
 	resources map[corev1.ResourceName]int
@@ -99,6 +104,9 @@ type leafMatch struct {
 	matching []bool
 	// leaves lists the leafIdx of the leaves in the set.
 	leaves []int32
+	// leafScores holds, by leafIdx, the preferred-affinity score of each
+	// matching leaf, or nil when every leaf has a zero score.
+	leafScores []int64
 }
 
 func sharedCountsKey(requests resources.Requests, empty bool) string {
@@ -116,8 +124,7 @@ func sharedCountsKey(requests resources.Requests, empty bool) string {
 // sharedCountsForPodSet returns the table to derive the counts of the PodSet
 // from, or nil when the PodSet has to use its own computation: a delegated
 // request is counted differently per leaf, DRA device limits cap leaves per
-// PodSet, multi-layer slices round the pod count of the inner domains, and
-// preferred affinity scores are not tracked in the table yet.
+// PodSet, and multi-layer slices round the pod count of the inner domains.
 func (s *TASFlavorSnapshot) sharedCountsForPodSet(
 	ctx context.Context,
 	r *topologyAssignmentPodRequirements,
@@ -131,7 +138,7 @@ func (s *TASFlavorSnapshot) sharedCountsForPodSet(
 	if err != nil {
 		return nil, err
 	}
-	if condition == nil || condition.scores != nil || condition.hasBoundedDeviceLimit() {
+	if condition == nil || condition.hasBoundedDeviceLimit() {
 		return nil, nil
 	}
 	table := s.sharedCountsFor(r)
@@ -198,14 +205,29 @@ func (s *TASFlavorSnapshot) leafSetCountsFor(table *sharedCounts, match *leafMat
 		return nil
 	}
 	set := &leafSetCounts{match: match, domainPods: make([]int32, s.domainCount)}
+	if match.leafScores != nil {
+		set.domainScores = make([]int64, s.domainCount)
+	}
 	cachingRemainingResourcesEnabled := features.Enabled(features.TASCachingRemainingResources)
 	for _, leafIdx := range match.leaves {
 		if !table.known[leafIdx] {
 			table.leafPods[leafIdx], table.limiting[leafIdx] = s.countLeaf(table, leafIdx, cachingRemainingResourcesEnabled)
 			table.known[leafIdx] = true
 		}
-		if pods := table.leafPods[leafIdx]; pods != 0 {
-			for d := &s.leafCandidates[leafIdx].leaf.domain; d != nil; d = d.parent {
+		leaf := s.leafCandidates[leafIdx].leaf
+		pods := table.leafPods[leafIdx]
+		if set.domainScores != nil {
+			if score := match.leafScores[leafIdx]; score != 0 {
+				set.domainScores[leaf.idx] = score
+				if pods > 0 {
+					for d := leaf.parent; d != nil; d = d.parent {
+						set.domainScores[d.idx] += score
+					}
+				}
+			}
+		}
+		if pods != 0 {
+			for d := &leaf.domain; d != nil; d = d.parent {
 				set.domainPods[d.idx] += pods
 			}
 		} else if limiting := table.limiting[leafIdx]; limiting != "" {
@@ -243,11 +265,19 @@ func (s *TASFlavorSnapshot) syncSharedCounts(table *sharedCounts) {
 			continue
 		}
 		pods, limiting := s.countLeaf(table, leafIdx, cachingRemainingResourcesEnabled)
-		before, delta := table.limiting[leafIdx], pods-table.leafPods[leafIdx]
+		oldPods := table.leafPods[leafIdx]
+		before, delta := table.limiting[leafIdx], pods-oldPods
 		if before == limiting && delta == 0 {
 			continue
 		}
 		table.limiting[leafIdx], table.leafPods[leafIdx] = limiting, pods
+		scoreSign := int64(0)
+		if oldPods == 0 && pods > 0 {
+			scoreSign = 1
+		} else if oldPods > 0 && pods == 0 {
+			scoreSign = -1
+		}
+		leaf := s.leafCandidates[leafIdx].leaf
 		for _, set := range table.sets {
 			if !set.match.matching[leafIdx] {
 				continue
@@ -266,8 +296,15 @@ func (s *TASFlavorSnapshot) syncSharedCounts(table *sharedCounts) {
 				}
 			}
 			if delta != 0 {
-				for d := &s.leafCandidates[leafIdx].leaf.domain; d != nil; d = d.parent {
+				for d := &leaf.domain; d != nil; d = d.parent {
 					set.domainPods[d.idx] += delta
+				}
+			}
+			if scoreSign != 0 && set.domainScores != nil {
+				if scoreDelta := scoreSign * set.match.leafScores[leafIdx]; scoreDelta != 0 {
+					for d := leaf.parent; d != nil; d = d.parent {
+						set.domainScores[d.idx] += scoreDelta
+					}
 				}
 			}
 		}
@@ -292,8 +329,15 @@ func (s *TASFlavorSnapshot) leafMatchFor(
 	}
 	if condition.match == nil {
 		match := &leafMatch{matching: make([]bool, len(s.leafCapacities)), leaves: make([]int32, 0, len(leaves))}
-		for _, leaf := range leaves {
-			match.matching[s.leaves[leaf.GetID()].leafIdx] = true
+		if condition.scores != nil {
+			match.leafScores = make([]int64, len(s.leafCapacities))
+		}
+		for i, leaf := range leaves {
+			leafIdx := s.leaves[leaf.GetID()].leafIdx
+			match.matching[leafIdx] = true
+			if match.leafScores != nil {
+				match.leafScores[leafIdx] = condition.scores[i]
+			}
 		}
 		for leafIdx, matching := range match.matching {
 			if matching {
@@ -325,6 +369,12 @@ func (s *TASFlavorSnapshot) deriveCounts(
 	clear(s.domainStates)
 	for idx, pods := range set.domainPods {
 		s.domainStates[idx].podCount[obligationNone] = pods
+	}
+	if set.domainScores != nil {
+		for idx, score := range set.domainScores {
+			s.domainStates[idx].affinityScore = score
+		}
+		s.counts.stats.sharedScored++
 	}
 
 	// Only the domains at the slice level and above carry numbers that depend

@@ -145,6 +145,9 @@ type countsCacheStats struct {
 	withAssumedUsage int
 	// derived counts the answers derived from a shared table.
 	derived int
+	// sharedScored counts the answers derived from a shared table with
+	// preferred-affinity scores maintained on top.
+	sharedScored int
 	// matchReused counts the node matchings taken from a PodSet with the same
 	// node filters.
 	matchReused int
