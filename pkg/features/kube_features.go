@@ -506,6 +506,13 @@ const (
 	// The preferred affinity will take precedence over the placement policy (eg. BestFit , LeastFreeCapacity).
 	TASRespectNodeAffinityPreferred featuregate.Feature = "TASRespectNodeAffinityPreferred"
 
+	// owner: @sanposhiho
+	//
+	// Computes the per-domain TAS counts incrementally and shares them between
+	// the PodSets of a scheduling cycle, instead of rebuilding them from all the
+	// nodes for every fit check. The placements are the same.
+	TASIncrementalCounts featuregate.Feature = "TASIncrementalCounts"
+
 	// owner: @ivnovakov
 	// issue: https://github.com/kubernetes-sigs/kueue/issues/10032
 	//
@@ -1153,6 +1160,7 @@ var defaultFeatureGateDependencies = map[featuregate.Feature][]featuregate.Featu
 	TASReplaceNodeOnNodeTaints:                          {TopologyAwareScheduling},
 	TASMultiLayerTopology:                               {TopologyAwareScheduling},
 	TASRespectNodeAffinityPreferred:                     {TopologyAwareScheduling},
+	TASIncrementalCounts:                                {TopologyAwareScheduling},
 	TASGroupedPodSetSlicing:                             {TopologyAwareScheduling},
 	TASRejectFalseUnconstrainedTopology:                 {TopologyAwareScheduling},
 	UnadmittedWorkloadsExplicitStatus:                   {UnadmittedWorkloadsObservability},
@@ -1732,6 +1740,10 @@ var defaultVersionedFeatureGates = map[featuregate.Feature]featuregate.Versioned
 
 	JobsWatchWorkloadPriorityClasses: {
 		{Version: version.MustParse("0.22"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	TASIncrementalCounts: {
+		{Version: version.MustParse("0.22"), Default: false, PreRelease: featuregate.Alpha},
 	},
 }
 

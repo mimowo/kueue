@@ -313,6 +313,12 @@ type TASFlavorSnapshot struct {
 	// multiple worker PodSet placements within the same scheduling cycle snapshot.
 	matchingLeavesCache map[podSetMatchKey]*matchingLeavesCacheEntry
 
+	// counts keeps the per-domain counts computed by fillInCounts, to update
+	// them incrementally. It stays empty unless
+	// the TASIncrementalCounts feature gate is enabled. See
+	// tas_incremental_counts.go.
+	counts tasCountsCache
+
 	// domainTASUsage holds the TAS usage of the domains which span several
 	// leaves, i.e. only when the hostname level is virtual. A
 	// TopologyAssignment on such a topology names the domain, not the node:
@@ -452,6 +458,7 @@ func (s *TASFlavorSnapshot) addNonTASUsage(domainID utiltas.TopologyDomainID, us
 	leafCapacity := s.leafCapacityOf(s.leaves[domainID])
 	leafCapacity.freeCapacity.Sub(usage)
 	leafCapacity.cachedRemainingCapacity = resources.LazyRequests{}
+	s.forgetCounts()
 }
 
 // adjustNonTASUsage is used only by a temporary scheduling probe, after the
@@ -631,6 +638,7 @@ func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usa
 	leafCapacity := s.leafCapacityOf(s.leaves[dom.id])
 	leafCapacity.tasUsage = updateUsage(leafCapacity.tasUsage, usage, op)
 	leafCapacity.cachedRemainingCapacity = resources.LazyRequests{}
+	s.recordLeafUsageChange(s.leaves[dom.id])
 }
 
 // updateUsage applies op to tracked and returns it, allocating on first use.
@@ -3086,6 +3094,19 @@ func (s *TASFlavorSnapshot) fillInCounts(
 	state *findTopologyAssignmentState,
 	nodesEvaluator simulator.NodeFeasibilityEvaluator,
 ) error {
+	if currentCountsMode() != countsModeOff {
+		return s.fillInCountsCached(ctx, requirements, state, nodesEvaluator)
+	}
+	return s.fillInCountsFull(ctx, requirements, state, nodesEvaluator)
+}
+
+// fillInCountsFull is fillInCounts visiting every leaf and every domain.
+func (s *TASFlavorSnapshot) fillInCountsFull(
+	ctx context.Context,
+	requirements *topologyAssignmentPodRequirements,
+	state *findTopologyAssignmentState,
+	nodesEvaluator simulator.NodeFeasibilityEvaluator,
+) error {
 	// cleanup the state in case some remaining values are present from computing
 	// assignments for previous PodSets. Truncating to discard the state
 	// slots of domain copies made for the previous PodSet.
@@ -3163,6 +3184,7 @@ func (s *TASFlavorSnapshot) recordUsageDomainCaps(requirements *topologyAssignme
 // so anything that changes what it reports has to call this.
 func (s *TASFlavorSnapshot) forgetMatchingLeaves() {
 	clear(s.matchingLeavesCache)
+	s.forgetCounts()
 }
 
 // podSetInfo merges a PodSet with its updates into the form the node filters read.
@@ -3465,6 +3487,7 @@ func (s *TASFlavorSnapshot) fillLeafCounts(leaf *leafDomain, requirements *topol
 	if leafDomainState.podCount[obligationNone] == 0 && limitingRes != "" {
 		state.stats.recordResourceExclusion(limitingRes)
 	}
+	s.counts.recordLeafLimiting(leaf, leafDomainState.podCount[obligationNone], limitingRes)
 	if requirements.leader == nil {
 		return
 	}
@@ -3517,7 +3540,9 @@ func (s *TASFlavorSnapshot) fillInCountsHelper(domain *domain, shape sliceShape,
 	innerSize, hasInnerConstraint := sliceSizeAtLevel[childLevel]
 
 	for childIdx, child := range domain.children {
-		s.fillInCountsHelper(child, shape, sliceLevelIdx, childLevel, sliceSizeAtLevel, leaderRequired)
+		if !s.counts.skipSubtree(child) {
+			s.fillInCountsHelper(child, shape, sliceLevelIdx, childLevel, sliceSizeAtLevel, leaderRequired)
+		}
 
 		childDomainState := s.domainStateOf(child)
 		childPodCount := childDomainState.podCount
