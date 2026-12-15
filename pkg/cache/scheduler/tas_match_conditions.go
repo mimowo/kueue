@@ -50,6 +50,17 @@ type conditionMatch struct {
 	// devicePodLimits holds the device check's limits of each leaf in leaves,
 	// or nil when KueueDRADeviceFeasibility is off.
 	devicePodLimits []devicePodLimit
+	// match is the same set indexed by leaf, filled on first use.
+	match *leafMatch
+}
+
+func (m *conditionMatch) hasBoundedDeviceLimit() bool {
+	for _, limit := range m.devicePodLimits {
+		if limit.bounded {
+			return true
+		}
+	}
+	return false
 }
 
 // matchConditionKey renders the node filters of the request as a string that is

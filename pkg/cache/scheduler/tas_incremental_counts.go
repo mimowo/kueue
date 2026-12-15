@@ -66,7 +66,7 @@ type countsModeType string
 const (
 	// countsModeOff always runs the full computation.
 	countsModeOff countsModeType = "Off"
-	// countsModeOn answers with the incremental computation.
+	// countsModeOn answers with the incremental and shared computation.
 	countsModeOn countsModeType = "On"
 )
 
@@ -101,6 +101,9 @@ type tasCountsCache struct {
 	generation uint32
 	// dirtyOnly makes fillInCountsHelper descend only into marked domains.
 	dirtyOnly bool
+	// aboveSliceOnly makes fillInCountsHelper stop at the slice level, below
+	// which the pod counts are already in place.
+	aboveSliceOnly bool
 
 	// leafLimiting, when set, receives by leafIdx the resource that keeps a
 	// leaf visited by fillLeafCounts from holding a single pod, or "" when it
@@ -110,6 +113,14 @@ type tasCountsCache struct {
 	overlayLimiting []corev1.ResourceName
 	// comparedStates is scratch space for countsDifferenceFromFull.
 	comparedStates []domainState
+
+	// shared holds one table of pod counts per distinct pod request, shared by
+	// every PodSet. See tas_shared_counts.go.
+	shared map[string]*sharedCounts
+	// sharedSeen marks, by leafIdx, the leaves already refreshed in the current
+	// sync of a shared table: those stamped with sharedGeneration.
+	sharedSeen       []uint32
+	sharedGeneration uint32
 
 	// matchesByCondition holds what the evaluator answered per distinct set of
 	// node filters (see matchConditionKey), so that PodSets with the same
@@ -132,6 +143,8 @@ type countsCacheStats struct {
 	// withAssumedUsage counts the answers completed with the usage assumed for
 	// the PodSets placed earlier in the same call.
 	withAssumedUsage int
+	// derived counts the answers derived from a shared table.
+	derived int
 	// matchReused counts the node matchings taken from a PodSet with the same
 	// node filters.
 	matchReused int
@@ -151,9 +164,11 @@ func (c *tasCountsCache) recordLeafLimiting(leaf *leafDomain, podCount int32, li
 
 // skipSubtree reports whether fillInCountsHelper leaves the state of the child
 // domain as it is: during an incremental update the state of an unmarked child
-// is already up to date.
-func (c *tasCountsCache) skipSubtree(child *domain) bool {
-	return c.dirtyOnly && c.dirty[child.idx] != c.generation
+// is already up to date, and below the slice level the counts derived from a
+// shared table are already in place.
+func (c *tasCountsCache) skipSubtree(child *domain, childLevel, sliceLevelIdx int) bool {
+	return (c.dirtyOnly && c.dirty[child.idx] != c.generation) ||
+		(c.aboveSliceOnly && childLevel > sliceLevelIdx)
 }
 
 // countsParams are the inputs of the roll-up that depend on the request rather
@@ -205,7 +220,7 @@ func (s *TASFlavorSnapshot) incrementalCountsApply(r *topologyAssignmentPodRequi
 	case s.virtualHostname, !s.leafIsNode():
 		// Usage is then also tracked per domain, outside the leaves.
 		return false
-	case r.requiredReplacementDomain != "", r.podRequirements.SimulateEmpty, state.spreadCounts != nil:
+	case r.requiredReplacementDomain != "", state.spreadCounts != nil:
 		return false
 	}
 	return true
@@ -213,17 +228,18 @@ func (s *TASFlavorSnapshot) incrementalCountsApply(r *topologyAssignmentPodRequi
 
 // recordLeafUsageChange notes that the capacity left on a leaf changed.
 func (s *TASFlavorSnapshot) recordLeafUsageChange(leaf *leafDomain) {
-	if s.counts.kept > 0 {
+	if s.counts.kept > 0 || len(s.counts.shared) > 0 {
 		s.counts.usageLog = append(s.counts.usageLog, int32(leaf.leafIdx))
 	}
 }
 
 // forgetCounts drops every kept answer.
 func (s *TASFlavorSnapshot) forgetCounts() {
-	if len(s.counts.perPodSet) == 0 && len(s.counts.usageLog) == 0 {
+	if len(s.counts.perPodSet) == 0 && len(s.counts.shared) == 0 && len(s.counts.usageLog) == 0 {
 		return
 	}
 	clear(s.counts.perPodSet)
+	clear(s.counts.shared)
 	s.counts.kept = 0
 	s.counts.usageLog = s.counts.usageLog[:0]
 }
@@ -282,6 +298,22 @@ func (s *TASFlavorSnapshot) fillInCountsFromKept(
 	nodesEvaluator simulator.NodeFeasibilityEvaluator,
 ) (*countsLeafData, error) {
 	key := *requirements.matchKey
+	_, matched := s.matchingLeavesCache[key]
+	table, err := s.sharedCountsForPodSet(ctx, requirements, state, nodesEvaluator)
+	if err != nil {
+		return nil, err
+	}
+	if requirements.podRequirements.SimulateEmpty {
+		// The answer for the empty cluster is not kept per PodSet: deriving it
+		// from the shared table is already cheap, and it never changes.
+		if table == nil {
+			if needLeafData {
+				return nil, nil
+			}
+			return nil, s.fillInCountsFull(ctx, requirements, state, nodesEvaluator)
+		}
+		return s.deriveAndVerify(ctx, table, requirements, state, nodesEvaluator)
+	}
 	params := countsParamsOf(state)
 	entry := s.counts.perPodSet[key]
 	if entry == nil || entry.params != params {
@@ -290,6 +322,9 @@ func (s *TASFlavorSnapshot) fillInCountsFromKept(
 		}
 		if entry == nil && len(s.counts.perPodSet) >= maxCountsCacheEntries {
 			s.forgetCounts()
+			if table != nil {
+				table = s.sharedCountsFor(requirements)
+			}
 		}
 		if entry != nil && entry.states != nil {
 			s.counts.kept--
@@ -299,31 +334,73 @@ func (s *TASFlavorSnapshot) fillInCountsFromKept(
 		// A PodSet asked about once is not worth keeping an answer for, unless
 		// the caller needs the per-leaf data that comes with it; and an answer
 		// is only kept once the matching leaves come from the cache.
-		if _, matched := s.matchingLeavesCache[key]; !matched || (!eagerCounts && !needLeafData) {
+		if !matched || (!eagerCounts && !needLeafData) {
+			if table != nil {
+				return s.deriveAndVerify(ctx, table, requirements, state, nodesEvaluator)
+			}
 			if needLeafData {
 				return nil, nil
 			}
 			return nil, s.fillInCountsFull(ctx, requirements, state, nodesEvaluator)
 		}
 	}
-	if entry.states == nil {
+	// With a table, deriving the answer again is cheaper than updating it once
+	// many leaves changed. Without one there is no such point: the update
+	// visits each changed leaf once, so at worst it costs what the full
+	// computation costs.
+	manyChanges := table != nil && len(s.counts.usageLog)-entry.logPos > len(s.leafCapacities)/4
+	if entry.states == nil || manyChanges || (table == nil && entry.limiting == nil) {
 		// Asked for the second time: from now on the answer is worth keeping.
-		// There is no point at which too much has changed for the update to pay
-		// off: it visits each changed leaf once, so at worst it costs what the
-		// full computation costs.
-		if err := s.fillInCountsAndKeep(ctx, entry, requirements, state, nodesEvaluator); err != nil {
+		if table == nil {
+			if err := s.fillInCountsAndKeep(ctx, entry, requirements, state, nodesEvaluator); err != nil {
+				return nil, err
+			}
+			return entry.leafData(), nil
+		}
+		leafData, err := s.deriveAndVerify(ctx, table, requirements, state, nodesEvaluator)
+		if err != nil {
 			return nil, err
 		}
-		return entry.leafData(), nil
+		s.keepCounts(entry)
+		// The per-leaf exclusion data is only maintained by the per-PodSet path.
+		entry.limiting, entry.matching, entry.resources = nil, nil, nil
+		return leafData, nil
 	}
-	if err := s.updateCounts(ctx, entry, requirements, state, nodesEvaluator); err != nil {
+	leafData := entry.leafData()
+	if table != nil {
+		entry.limiting, entry.matching, entry.resources = nil, nil, nil
+		match, err := s.updateCountsFromShared(ctx, table, entry, requirements, state, nodesEvaluator)
+		if err != nil {
+			return nil, err
+		}
+		leafData = &countsLeafData{matching: match.matching, limiting: table.limiting}
+	} else if err := s.updateCounts(ctx, entry, requirements, state, nodesEvaluator); err != nil {
 		return nil, err
 	}
 	s.counts.stats.incremental++
 	if err := s.checkCounts(ctx, requirements, state, nodesEvaluator); err != nil {
 		return nil, err
 	}
-	return entry.leafData(), nil
+	return leafData, nil
+}
+
+// deriveAndVerify loads the counts of the PodSet from the shared table.
+func (s *TASFlavorSnapshot) deriveAndVerify(
+	ctx context.Context,
+	table *sharedCounts,
+	requirements *topologyAssignmentPodRequirements,
+	state *findTopologyAssignmentState,
+	nodesEvaluator simulator.NodeFeasibilityEvaluator,
+) (*countsLeafData, error) {
+	match, err := s.deriveCounts(ctx, table, requirements, state, nodesEvaluator)
+	if err != nil {
+		return nil, err
+	}
+	s.counts.stats.derived++
+	if err := s.checkCounts(ctx, requirements, state, nodesEvaluator); err != nil {
+		return nil, err
+	}
+	return &countsLeafData{matching: match.matching, limiting: table.limiting}, nil
 }
 
 // keepCounts stores the domain states just computed as the answer of entry.

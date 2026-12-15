@@ -314,7 +314,7 @@ type TASFlavorSnapshot struct {
 	matchingLeavesCache map[podSetMatchKey]*matchingLeavesCacheEntry
 
 	// counts keeps the per-domain counts computed by fillInCounts, to update
-	// them incrementally. It stays empty unless
+	// them incrementally and share them between PodSets. It stays empty unless
 	// the TASIncrementalCounts feature gate is enabled. See
 	// tas_incremental_counts.go.
 	counts tasCountsCache
@@ -3558,7 +3558,7 @@ func (s *TASFlavorSnapshot) fillInCountsHelper(domain *domain, shape sliceShape,
 	innerSize, hasInnerConstraint := sliceSizeAtLevel[childLevel]
 
 	for childIdx, child := range domain.children {
-		if !s.counts.skipSubtree(child) {
+		if !s.counts.skipSubtree(child, childLevel, sliceLevelIdx) {
 			s.fillInCountsHelper(child, shape, sliceLevelIdx, childLevel, sliceSizeAtLevel, leaderRequired)
 		}
 

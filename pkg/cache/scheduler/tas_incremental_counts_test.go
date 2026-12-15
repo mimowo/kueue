@@ -190,6 +190,9 @@ func askWithChangingUsage(t *testing.T, mode countsModeType, eager bool) {
 	if snapshot.counts.stats.incremental == 0 {
 		t.Error("no answer was computed incrementally")
 	}
+	if snapshot.counts.stats.derived == 0 {
+		t.Error("no answer was derived from a shared table")
+	}
 }
 
 // askRequiringRack places a PodSet of 40 pods that must fit in one rack.
