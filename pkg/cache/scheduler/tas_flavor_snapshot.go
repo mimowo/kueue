@@ -481,13 +481,10 @@ func (s *TASFlavorSnapshot) adjustNonTASUsage(domainID utiltas.TopologyDomainID,
 }
 
 func (s *TASFlavorSnapshot) updateTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp, count int32) {
-	u := usage.Clone()
-	u.Add(resources.NewRequestsFromMap(map[corev1.ResourceName]int64{corev1.ResourcePods: int64(count)}))
-	if op == add {
-		s.addTASUsage(domainID, u)
-	} else {
-		s.removeTASUsage(domainID, u)
-	}
+	// The Pod count goes straight into the tracked usage: this runs for every
+	// domain of every preemption candidate, so it does not build a copy of the
+	// usage with the count merged in.
+	s.applyTASUsage(domainID, usage, op, int64(count), true)
 }
 
 func (s *TASFlavorSnapshot) getRemainingCapacity(leaf *leafDomain) resources.Requests {
@@ -617,16 +614,17 @@ func (s *TASFlavorSnapshot) updateTASUsageForHeldDomains(usage workload.TASFlavo
 }
 
 func (s *TASFlavorSnapshot) addTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests) {
-	s.applyTASUsage(domainID, usage, add)
+	s.applyTASUsage(domainID, usage, add, 0, false)
 }
 
 func (s *TASFlavorSnapshot) removeTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests) {
-	s.applyTASUsage(domainID, usage, subtract)
+	s.applyTASUsage(domainID, usage, subtract, 0, false)
 }
 
 // applyTASUsage records usage against the domain the TopologyAssignment names,
-// as resolved by usageDomain.
-func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp) {
+// as resolved by usageDomain. With countPods it also records pods of the Pods
+// resource, on top of what usage holds.
+func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usage resources.Requests, op usageOp, pods int64, countPods bool) {
 	dom := s.usageDomain(domainID)
 	if dom == nil {
 		// this can happen if there is an admitted workload for which the
@@ -636,18 +634,18 @@ func (s *TASFlavorSnapshot) applyTASUsage(domainID utiltas.TopologyDomainID, usa
 		return
 	}
 	if s.virtualHostname {
-		s.domainTASUsage[dom.id] = updateUsage(s.domainTASUsage[dom.id], usage, op)
+		s.domainTASUsage[dom.id] = updateUsage(s.domainTASUsage[dom.id], usage, op, pods, countPods)
 		return
 	}
 	leafCapacity := s.leafCapacityOf(s.leaves[dom.id])
-	leafCapacity.tasUsage = updateUsage(leafCapacity.tasUsage, usage, op)
+	leafCapacity.tasUsage = updateUsage(leafCapacity.tasUsage, usage, op, pods, countPods)
 	leafCapacity.cachedRemainingCapacity = resources.LazyRequests{}
 	s.recordLeafUsageChange(s.leaves[dom.id])
 }
 
 // updateUsage applies op to tracked and returns it, allocating on first use.
 // The result must be stored back, as tracked may have been nil.
-func updateUsage(tracked, usage resources.Requests, op usageOp) resources.Requests {
+func updateUsage(tracked, usage resources.Requests, op usageOp, pods int64, countPods bool) resources.Requests {
 	if tracked == nil {
 		tracked = resources.NewRequests()
 	}
@@ -655,6 +653,10 @@ func updateUsage(tracked, usage resources.Requests, op usageOp) resources.Reques
 		tracked.Add(usage)
 	} else {
 		tracked.Sub(usage)
+		pods = -pods
+	}
+	if countPods {
+		tracked.Set(corev1.ResourcePods, tracked.ResourceValue(corev1.ResourcePods).AddInt64(pods))
 	}
 	return tracked
 }
@@ -756,7 +758,7 @@ func (s *TASFlavorSnapshot) Fits(flavorUsage workload.TASFlavorUsage) bool {
 		if fitCount < domainUsage.Count {
 			return false
 		}
-		assumed[dom.id] = updateUsage(assumed[dom.id], perPod.ScaledUp(int64(domainUsage.Count)), add)
+		assumed[dom.id] = updateUsage(assumed[dom.id], perPod.ScaledUp(int64(domainUsage.Count)), add, 0, false)
 	}
 	return true
 }
