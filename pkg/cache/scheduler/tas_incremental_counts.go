@@ -111,6 +111,15 @@ type tasCountsCache struct {
 	// comparedStates is scratch space for countsDifferenceFromFull.
 	comparedStates []domainState
 
+	// matchesByCondition holds what the evaluator answered per distinct set of
+	// node filters (see matchConditionKey), so that PodSets with the same
+	// filters share one pass over the nodes and one set of leaves. See
+	// tas_match_conditions.go.
+	matchesByCondition map[string]*conditionMatch
+	// matchNodesSnapshot is the nodesSnapshot that matchesByCondition was
+	// built against.
+	matchNodesSnapshot *nodesSnapshot
+
 	// stats counts how the answers were obtained. It is read by tests.
 	stats countsCacheStats
 }
@@ -123,6 +132,9 @@ type countsCacheStats struct {
 	// withAssumedUsage counts the answers completed with the usage assumed for
 	// the PodSets placed earlier in the same call.
 	withAssumedUsage int
+	// matchReused counts the node matchings taken from a PodSet with the same
+	// node filters.
+	matchReused int
 }
 
 // recordLeafLimiting notes the resource that keeps the leaf from holding a

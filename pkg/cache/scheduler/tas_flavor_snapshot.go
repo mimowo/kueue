@@ -392,6 +392,10 @@ type matchingLeavesCacheEntry struct {
 	// same reason as the scores.
 	devicePodLimits []devicePodLimit
 	stats           *tasExclusionStats
+	// condition is the answer shared between the PodSets with the same node
+	// filters that the entry was taken from. It is only set with the
+	// TASIncrementalCounts feature gate, and never for the leader's entries.
+	condition *conditionMatch
 }
 
 type tasFlavorSnapshotOptions struct {
@@ -779,6 +783,9 @@ type topologyAssignmentPodRequirements struct {
 	assumedUsage              *assumedUsage
 	requiredReplacementDomain utiltas.TopologyDomainID
 	matchKey                  *podSetMatchKey
+	// matchInfo is the PodSet the node filters in podRequirements were built
+	// from. It is set together with matchKey.
+	matchInfo *podset.PodSetInfo
 }
 
 // leaderRequirements is what TAS needs to place the leader Pod of a PodSet group.
@@ -2002,6 +2009,9 @@ func (s *TASFlavorSnapshot) newTopologyAssignmentPodRequirements(
 	}
 	requirements.podRequirements = podRequirements
 	requirements.matchKey = s.podSetMatchKeyFor(workersTasPodSetRequests, leaderTasPodSetRequests, requirements.assumedUsage, simulateEmpty, wl, draChecker)
+	if requirements.matchKey != nil {
+		requirements.matchInfo = &info
+	}
 
 	if leaderTasPodSetRequests != nil && features.Enabled(features.TASLeaderPodSetFeasibility) {
 		leaderInfo, reason := podSetInfo(*leaderTasPodSetRequests)
@@ -3184,6 +3194,7 @@ func (s *TASFlavorSnapshot) recordUsageDomainCaps(requirements *topologyAssignme
 // so anything that changes what it reports has to call this.
 func (s *TASFlavorSnapshot) forgetMatchingLeaves() {
 	clear(s.matchingLeavesCache)
+	s.forgetSharedMatching()
 	s.forgetCounts()
 }
 
@@ -3393,13 +3404,20 @@ func (s *TASFlavorSnapshot) getMatchingLeaves(
 		cached, found := s.matchingLeavesCache[*requirements.matchKey]
 		if found {
 			for i, leaf := range cached.leaves {
-				leaf.SetAffinityScore(cached.affinityScores[i])
+				var score int64
+				if cached.affinityScores != nil {
+					score = cached.affinityScores[i]
+				}
+				leaf.SetAffinityScore(score)
 				if cached.devicePodLimits != nil {
 					s.domainStateOf(&s.leaves[leaf.GetID()].domain).setDeviceLimit(cached.devicePodLimits[i])
 				}
 			}
 			return cached.leaves, cached.stats, nil
 		}
+	}
+	if currentCountsMode() != countsModeOff {
+		return s.getSharedMatchingLeaves(ctx, requirements, nodesEvaluator)
 	}
 
 	leafStats := newTASExclusionStats()
